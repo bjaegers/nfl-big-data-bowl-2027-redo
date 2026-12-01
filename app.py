@@ -1306,12 +1306,13 @@ elif nav_choice == "📖 Methodology, EDA & Ensembling":
     t1_res = tier_results[t1_name]
     t2_res = tier_results[t2_name]
 
-    m_tab1, m_tab2, m_tab3, m_tab4, m_tab5 = st.tabs([
+    m_tab1, m_tab2, m_tab3, m_tab4, m_tab5, m_tab6 = st.tabs([
         "1️⃣ EDA & Data Audit",
         "2️⃣ Engineered Features & Targets",
         "3️⃣ Modeling Process",
         "4️⃣ Validation & Leakage Control",
         "5️⃣ Ensembling Process",
+        "6️⃣ References & Documentation",
     ])
 
     # =========================================================
@@ -1752,6 +1753,66 @@ elif nav_choice == "📖 Methodology, EDA & Ensembling":
             f"(`r = {ens_comp_df['Avg Single Model'].mean():.3f}`) by **`{avg_gain_all:+.3f}`** while smoothing variance across every target suite."
         )
         st.dataframe(ens_comp_df, width="stretch", hide_index=True)
+
+    # =========================================================
+    # SECTION 6: REFERENCES & TECHNICAL DOCUMENTATION
+    # =========================================================
+    with m_tab6:
+        st.subheader("6️⃣ References, Official Documentation & Foundational Papers")
+        st.markdown(
+            "Every model family, regularization mechanism, validation rule, and ensembling technique implemented in "
+            "`skill_position_nn.py` maps directly to established statistical learning documentation and peer-reviewed literature:"
+        )
+
+        ref_c1, ref_c2 = st.columns(2)
+        with ref_c1:
+            st.markdown(
+                """
+                #### 🧠 1. Dual-Branch Multi-Task Neural Network
+                - **Multi-Task Learning (Hard Parameter Sharing & Shared Bottleneck)**:
+                  - Sebastian Ruder (2017), *An Overview of Multi-Task Learning in Deep Neural Networks* — [arXiv:1706.05098](https://arxiv.org/abs/1706.05098) | [ruder.io Guide](https://www.ruder.io/multi-task-learning/)
+                  - Rich Caruana (1997), *Multitask Learning*, Machine Learning 28(1), 41–75.
+                - **Residual / Skip Connections (`W_skip` + Nonlinear Residual)**:
+                  - Kaiming He, Xiangyu Zhang, Shaoqing Ren, & Jian Sun (2015), *Deep Residual Learning for Image Recognition* — [arXiv:1512.03385](https://arxiv.org/abs/1512.03385)
+                - **SiLU (Swish) Activation Function**:
+                  - Official Docs: [PyTorch `torch.nn.SiLU` Documentation](https://pytorch.org/docs/stable/generated/torch.nn.SiLU.html)
+                  - Stefan Elfwing, Eiji Uchibe, & Kenji Doya (2018), *Sigmoid-Weighted Linear Units for Neural Network Function Approximation in Reinforcement Learning* — [arXiv:1702.03118](https://arxiv.org/abs/1702.03118)
+                - **Smooth-L1 / Huber Loss (Outlier-Robust Regression)**:
+                  - Official Docs: [PyTorch `torch.nn.HuberLoss` Documentation](https://pytorch.org/docs/stable/generated/torch.nn.HuberLoss.html)
+                  - Peter J. Huber (1964), *Robust Estimation of a Location Parameter*, Annals of Mathematical Statistics 35(1), 73–101.
+                - **Adam Optimizer & Cosine Annealing Learning Rate**:
+                  - Adam Docs & Paper: [PyTorch `torch.optim.Adam`](https://pytorch.org/docs/stable/generated/torch.optim.Adam.html) | Diederik P. Kingma & Jimmy Ba (2015), [arXiv:1412.6980](https://arxiv.org/abs/1412.6980)
+                  - Cosine Annealing Docs & Paper: [PyTorch `CosineAnnealingLR`](https://pytorch.org/docs/stable/generated/torch.optim.lr_scheduler.CosineAnnealingLR.html) | Ilya Loshchilov & Frank Hutter (2017), [arXiv:1608.03983](https://arxiv.org/abs/1608.03983)
+                """
+            )
+
+        with ref_c2:
+            st.markdown(
+                """
+                #### 📊 2. Bayesian Hierarchical Model & In-Season Updating
+                - **Hierarchical Partial Pooling, Shrinkage & Conjugate Normal-Normal Updating**:
+                  - Andrew Gelman, John B. Carlin, Hal S. Stern, David B. Dunson, Aki Vehtari, & Donald B. Rubin (2013), *Bayesian Data Analysis (3rd Ed.)* — [Official Book Homepage & Free PDF](http://www.stat.columbia.edu/~gelman/book/) *(Chapters 2 & 5)*
+                  - Interactive Tutorial: [PyMC — A Primer on Bayesian Methods for Multilevel Modeling](https://www.pymc.io/projects/examples/en/latest/generalized_linear_models/multilevel_modeling.html)
+                - **Bayesian Ridge & Automatic Relevance Determination (ARD)**:
+                  - Official Docs: [Scikit-learn Bayesian Regression (`BayesianRidge` & `ARDRegression`) User Guide](https://scikit-learn.org/stable/modules/linear_model.html#bayesian-regression)
+                  - David J. C. MacKay (1992), *Bayesian Interpolation*, Neural Computation 4(3), 415–447; Michael E. Tipping (2001), *Sparse Bayesian Learning and the Relevance Vector Machine*, JMLR 1, 211–244.
+
+                #### 🌲 3. XGBoost / Gradient Boosted Decision Trees
+                - **Regularized Tree Boosting & Sparsity-Aware Native `NaN` Split Finding**:
+                  - Official Docs: [XGBoost — Introduction to Boosted Trees](https://xgboost.readthedocs.io/en/latest/tutorials/model.html)
+                  - Tianqi Chen & Carlos Guestrin (2016), *XGBoost: A Scalable Tree Boosting System* (ACM SIGKDD '16) — [arXiv:1603.02754](https://arxiv.org/abs/1603.02754) *(Section 3.4: Sparsity-aware Split Finding)*
+
+                #### 🧩 4. Ensembling, Validation & Nearest-Neighbor Comps
+                - **Weighted Convex Ensembling & Stacked Generalization**:
+                  - Official Docs: [Scikit-learn Ensemble Methods (`VotingRegressor` & `StackingRegressor`) User Guide](https://scikit-learn.org/stable/modules/ensemble.html)
+                  - David H. Wolpert (1992), *Stacked Generalization*, Neural Networks 5(2), 241–259; Thomas G. Dietterich (2000), *Ensemble Methods in Machine Learning*, LNCS 1857, 1–15.
+                - **K-Fold Cross-Validation & Leakage Control**:
+                  - Official Docs: [Scikit-learn Cross-Validation User Guide](https://scikit-learn.org/stable/modules/cross_validation.html)
+                - **Missingness-Aware Nearest-Neighbor Imputation (`KNNImputer`)**:
+                  - Official Docs: [Scikit-learn Nearest Neighbors Imputation User Guide](https://scikit-learn.org/stable/modules/impute.html)
+                """
+            )
+
 
 
 
