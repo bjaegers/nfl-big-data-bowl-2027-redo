@@ -31,6 +31,7 @@ import math
 import duckdb
 import numpy as np
 import pandas as pd
+import feature_modules as fm
 
 _ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
 _FULL_DB = os.path.join(_ROOT_DIR, "nfl_data.duckdb")
@@ -94,14 +95,14 @@ def _is_player_td(row):
 # ---------------------------------------------------------------------------
 # Feature Extraction & Team-Impact Pipeline from DuckDB
 # ---------------------------------------------------------------------------
-def build_skill_position_dataset(con=None):
+def build_skill_position_dataset(con=None, registry=None, module_ids=None):
     """
-    Extracts and engineers:
-      - Combine physical measurements & athletic indices from `combine_results`
-      - Frame-by-frame Combine drill movement kinematics & phase profiles from `combine_tracking`
-      - Box-score, 4th-Quarter Clutch, and Beyond-Box-Score Team Impact & Gravity targets
-      - Individual player-game logs (`player_games_df`) across all rookie and career games
+    Extracts and engineers modular End-of-Combine feature blocks via `FeatureRegistry`
+    (Combine Physical, 10 Hz Movement Tracking, Player Bio & Conference Context, Combine NGS Scores,
+    plus any future registered modules) alongside Box-Score, Q4 Clutch, and Team-Impact targets.
     """
+    if registry is None:
+        registry = fm.DEFAULT_REGISTRY
     close_con = False
     if con is None:
         con = duckdb.connect(DB_PATH, read_only=True)
@@ -111,7 +112,7 @@ def build_skill_position_dataset(con=None):
     players_df = con.execute("""
         SELECT 
             p.nfl_id, p.display_name, p.nfl_position, p.draft_year,
-            p.college_name, p.college_conference,
+            p.birth_date, p.college_name, p.college_conference,
             c.combine_height, c.combine_weight, c.hand_size, c.arm_length, c.wing_span,
             c.ten_yd_split, c.forty, c.vertical, c.broad_jump, c.three_cone, c.short_shuttle, c.bench_reps,
             c.ngs_athleticism_score, c.ngs_college_production_score, c.ngs_final_score
@@ -121,128 +122,9 @@ def build_skill_position_dataset(con=None):
         ORDER BY p.draft_year, p.display_name
     """).df()
 
-    # Derived Combine Physical Indices
-    players_df["is_wr"] = (players_df["nfl_position"] == "WR").astype(float)
-    players_df["is_te"] = (players_df["nfl_position"] == "TE").astype(float)
-    players_df["bmi"] = (players_df["combine_weight"] * 703.0) / (players_df["combine_height"] ** 2)
-    players_df["speed_score"] = (players_df["combine_weight"] * 200.0) / (players_df["forty"] ** 4)
-    players_df["burst_score"] = players_df["vertical"] + players_df["broad_jump"]
-    players_df["agility_score"] = players_df["three_cone"] + players_df["short_shuttle"]
-    players_df["catch_radius"] = (
-        players_df["arm_length"] + players_df["wing_span"] + players_df["hand_size"]
-    )
-
-    # 2. Combine Movement Tracking Kinematics & Temporal Trajectory Profiles
-    tracking_df = con.execute("""
-        SELECT 
-            ct.nfl_id, ct.drill_type, ct.drill_name, ct.attempt, ct.time,
-            ct.x, ct.y, ct.s, ct.a, ct.dis, ct.dir
-        FROM combine_tracking ct
-        JOIN players p ON ct.nfl_id = p.nfl_id
-        WHERE p.nfl_position IN ('WR', 'TE', 'RB', 'FB')
-          AND ct.entity_type = 'PLAYER'
-        ORDER BY ct.nfl_id, ct.drill_name, ct.attempt, ct.time
-    """).df()
-
-    tracking_df["prev_dir"] = tracking_df.groupby(["nfl_id", "drill_name", "attempt"])["dir"].shift(1)
-    tracking_df["prev_s"] = tracking_df.groupby(["nfl_id", "drill_name", "attempt"])["s"].shift(1)
-    diff = (tracking_df["dir"] - tracking_df["prev_dir"] + 180.0) % 360.0 - 180.0
-    tracking_df["delta_dir"] = diff.abs()
-    tracking_df["tangential_a"] = (tracking_df["s"] - tracking_df["prev_s"]) / 0.1
-    tracking_df["centripetal_a"] = tracking_df["s"] * np.radians(tracking_df["delta_dir"]) / 0.1
-    tracking_df["cod_efficiency"] = np.where(
-        (tracking_df["delta_dir"] > 20.0) & (tracking_df["s"] > 2.0), tracking_df["s"], np.nan
-    )
-
-    active_tr = tracking_df[tracking_df["s"] > 1.5].copy()
-    active_tr["frame_idx"] = active_tr.groupby(["nfl_id", "drill_name", "attempt"]).cumcount()
-    active_tr["frame_cnt"] = active_tr.groupby(["nfl_id", "drill_name", "attempt"])["s"].transform("count")
-    active_tr["rel_pos"] = active_tr["frame_idx"] / np.maximum(1, active_tr["frame_cnt"] - 1)
-
-    # A. 40-Yard Dash Tracking Kinematics & Temporal Phase Curve
-    forty_tr = tracking_df[tracking_df["drill_type"] == "FORTY_YARD_DASH"]
-    forty_feats = forty_tr.groupby("nfl_id").agg(
-        tr40_max_s=("s", "max"),
-        tr40_p90_s=("s", lambda x: np.percentile(x.dropna(), 90) if len(x.dropna()) > 0 else np.nan),
-        tr40_mean_s=("s", "mean"),
-        tr40_max_a=("a", "max"),
-        tr40_p90_a=("a", lambda x: np.percentile(x.dropna(), 90) if len(x.dropna()) > 0 else np.nan),
-        tr40_max_tang_a=("tangential_a", lambda x: np.percentile(x.dropna(), 95) if len(x.dropna()) > 0 else np.nan),
-    ).reset_index()
-
-    forty_act = active_tr[active_tr["drill_type"] == "FORTY_YARD_DASH"]
-    if len(forty_act) > 0:
-        p1 = forty_act[forty_act["rel_pos"] < 0.25].groupby("nfl_id")["a"].max().rename("tr40_phase1_burst_a")
-        p2 = forty_act[(forty_act["rel_pos"] >= 0.25) & (forty_act["rel_pos"] < 0.50)].groupby("nfl_id")["s"].mean().rename("tr40_phase2_drive_s")
-        p4 = forty_act[forty_act["rel_pos"] >= 0.75].groupby("nfl_id")["s"].mean().rename("tr40_phase4_finish_s")
-        forty_feats = forty_feats.merge(p1, on="nfl_id", how="left").merge(p2, on="nfl_id", how="left").merge(p4, on="nfl_id", how="left")
-        forty_feats["tr40_speed_retention"] = forty_feats["tr40_phase4_finish_s"] / forty_feats["tr40_max_s"]
-
-    # B. Agility Drill Tracking Features (3-Cone + Short Shuttle)
-    agil_tr = tracking_df[tracking_df["drill_type"].isin(["THREE_CONE_DRILL", "SHORT_SHUTTLE"])]
-    agil_feats = agil_tr.groupby("nfl_id").agg(
-        tragil_max_s=("s", "max"),
-        tragil_mean_s=("s", "mean"),
-        tragil_max_a=("a", "max"),
-        tragil_p90_a=("a", lambda x: np.percentile(x.dropna(), 90) if len(x.dropna()) > 0 else np.nan),
-        tragil_max_centrip=("centripetal_a", lambda x: np.percentile(x.dropna(), 95) if len(x.dropna()) > 0 else np.nan),
-        tragil_cod_speed=("cod_efficiency", "mean"),
-    ).reset_index()
-
-    # C. Positional Route / Skill Drill Tracking Features (SKILL_DRILLS_WR / SKILL_DRILLS_TE)
-    route_tr = tracking_df[tracking_df["drill_type"].isin(["SKILL_DRILLS_WR", "SKILL_DRILLS_TE"])]
-    route_feats = route_tr.groupby("nfl_id").agg(
-        trroute_drills_count=("drill_name", "nunique"),
-        trroute_max_s=("s", "max"),
-        trroute_p90_s=("s", lambda x: np.percentile(x.dropna(), 90) if len(x.dropna()) > 0 else np.nan),
-        trroute_mean_s=("s", "mean"),
-        trroute_max_a=("a", "max"),
-        trroute_p90_a=("a", lambda x: np.percentile(x.dropna(), 90) if len(x.dropna()) > 0 else np.nan),
-        trroute_max_decel=("tangential_a", lambda x: np.percentile(x.dropna(), 5) if len(x.dropna()) > 0 else np.nan),
-        trroute_max_centrip=("centripetal_a", lambda x: np.percentile(x.dropna(), 95) if len(x.dropna()) > 0 else np.nan),
-        trroute_cod_speed=("cod_efficiency", "mean"),
-    ).reset_index()
-
-    specific_drills = [
-        "GAUNTLET_DRILL",
-        "GO_ROUTE_RIGHT",
-        "SLANT_ROUTE_LEFT",
-        "DAGGER_ROUTE_LEFT",
-        "CURL_ROUTE_RIGHT",
-        "OVER_SHOULDER_ADJUST",
-    ]
-    for dname in specific_drills:
-        prefix = f"drill_{dname.lower()[:8]}"
-        sub = (
-            route_tr[route_tr["drill_name"] == dname]
-            .groupby("nfl_id")
-            .agg(
-                **{
-                    f"{prefix}_max_s": ("s", "max"),
-                    f"{prefix}_max_a": ("a", "max"),
-                    f"{prefix}_cod_s": ("cod_efficiency", "mean"),
-                }
-            )
-            .reset_index()
-        )
-        route_feats = route_feats.merge(sub, on="nfl_id", how="left")
-
-    route_act = active_tr[active_tr["drill_type"].isin(["SKILL_DRILLS_WR", "SKILL_DRILLS_TE"])]
-    if len(route_act) > 0:
-        late_r = route_act[route_act["rel_pos"] >= 0.75].groupby(["nfl_id", "drill_name", "attempt"])["s"].mean().reset_index().rename(columns={"s": "late_s"})
-        peak_r = route_act.groupby(["nfl_id", "drill_name", "attempt"])["s"].max().reset_index().rename(columns={"s": "peak_s"})
-        ret_df = peak_r.merge(late_r, on=["nfl_id", "drill_name", "attempt"])
-        ret_df["ret"] = ret_df["late_s"] / ret_df["peak_s"]
-        g_ret = ret_df[ret_df["drill_name"] == "GAUNTLET_DRILL"].groupby("nfl_id")["ret"].mean().rename("gauntlet_speed_retention")
-        r_ret = ret_df.groupby("nfl_id")["ret"].mean().rename("route_late_speed_retention")
-        route_feats = route_feats.merge(g_ret, on="nfl_id", how="left").merge(r_ret, on="nfl_id", how="left")
-
-    df = (
-        players_df.merge(forty_feats, on="nfl_id", how="left")
-        .merge(agil_feats, on="nfl_id", how="left")
-        .merge(route_feats, on="nfl_id", how="left")
-    )
-    df["route_to_40_speed_ratio"] = df["trroute_max_s"] / df["tr40_max_s"]
+    # 2. Execute Modular Feature Blocks via FeatureRegistry
+    df, artifacts = registry.build_all(con, players_df, module_ids=module_ids)
+    tracking_df = artifacts.get("combine_movement", pd.DataFrame())
 
     # 3. Play-by-Play Targets: Box Score, Q4 Clutch, and Beyond-Box-Score Team Impact & Gravity
     plays = con.execute("""
@@ -571,81 +453,18 @@ def build_skill_position_dataset(con=None):
 
 
 # ---------------------------------------------------------------------------
-# Feature Tiers & Target Definitions
+# Modular Feature Tiers & Target Definitions (Powered by feature_modules.py)
 # ---------------------------------------------------------------------------
-PHYSICAL_FEATURES = [
-    "is_wr",
-    "is_te",
-    "combine_height",
-    "combine_weight",
-    "bmi",
-    "hand_size",
-    "arm_length",
-    "wing_span",
-    "catch_radius",
-    "ten_yd_split",
-    "forty",
-    "speed_score",
-    "vertical",
-    "broad_jump",
-    "burst_score",
-    "three_cone",
-    "short_shuttle",
-    "agility_score",
-    "bench_reps",
-]
+PHYSICAL_FEATURES = fm.COMBINE_PHYSICAL_FEATURES
+MOVEMENT_FEATURES = fm.COMBINE_MOVEMENT_FEATURES
+BIO_CONFERENCE_FEATURES = fm.PLAYER_BIO_CONFERENCE_FEATURES
+NGS_PRE_DRAFT_FEATURES = fm.COMBINE_NGS_FEATURES
 
-MOVEMENT_FEATURES = [
-    "tr40_max_s",
-    "tr40_p90_s",
-    "tr40_mean_s",
-    "tr40_max_a",
-    "tr40_p90_a",
-    "tr40_max_tang_a",
-    "tr40_phase1_burst_a",
-    "tr40_phase2_drive_s",
-    "tr40_phase4_finish_s",
-    "tr40_speed_retention",
-    "tragil_max_s",
-    "tragil_mean_s",
-    "tragil_max_a",
-    "tragil_p90_a",
-    "tragil_max_centrip",
-    "tragil_cod_speed",
-    "trroute_max_s",
-    "trroute_p90_s",
-    "trroute_mean_s",
-    "trroute_max_a",
-    "trroute_p90_a",
-    "trroute_max_decel",
-    "trroute_max_centrip",
-    "trroute_cod_speed",
-    "route_to_40_speed_ratio",
-    "gauntlet_speed_retention",
-    "route_late_speed_retention",
-    "drill_gauntlet_max_s",
-    "drill_gauntlet_max_a",
-    "drill_go_route_max_s",
-    "drill_go_route_max_a",
-    "drill_slant_ro_max_s",
-    "drill_slant_ro_max_a",
-    "drill_dagger_r_max_s",
-    "drill_dagger_r_max_a",
-    "drill_curl_rou_max_s",
-    "drill_curl_rou_max_a",
-    "drill_over_sho_max_s",
-    "drill_over_sho_max_a",
-]
-
-NGS_PRE_DRAFT_FEATURES = [
-    "ngs_athleticism_score",
-    "ngs_college_production_score",
-    "ngs_final_score",
-]
-
+FEATURE_REGISTRY = fm.DEFAULT_REGISTRY
+PRESET_MODULE_TIERS = fm.PRESET_MODULE_TIERS
 FEATURE_TIERS = {
-    "Tier 1: Pure Combine Physical + Movement Tracking": PHYSICAL_FEATURES + MOVEMENT_FEATURES,
-    "Tier 2: Full End-of-Combine Package (Physical + Movement + Combine NGS Scores)": PHYSICAL_FEATURES + MOVEMENT_FEATURES + NGS_PRE_DRAFT_FEATURES,
+    tier_name: FEATURE_REGISTRY.get_feature_list(mod_ids)
+    for tier_name, mod_ids in PRESET_MODULE_TIERS.items()
 }
 
 BOX_CLUTCH_TARGETS = [
@@ -1124,16 +943,15 @@ class MultiTargetXGBoostRegressor:
 # ---------------------------------------------------------------------------
 # 5-Fold Cross-Validation Training & Multi-Model Evaluation Suite
 # ---------------------------------------------------------------------------
-def train_and_evaluate_tiers(df, k=5, seed=42):
+def train_and_evaluate_feature_set(df, feat_cols, module_ids=None, registry=None, k=5, seed=42):
     """
-    Trains 5-Fold Cross-Validated ensembles of:
-      - Dual-Branch Multi-Task Neural Network
-      - Bayesian Hierarchical Model (with analytical 10th-90th pct Floor/Ceiling intervals)
-      - XGBoost / Gradient Boosted Decision Trees
-      - Hybrid Stack Ensemble (0.45 NN + 0.35 Bayesian + 0.20 XGBoost)
-    across all 3 Feature Tiers and all 11 Targets.
+    Trains and evaluates a 5-Fold Cross-Validated multi-model suite (Dual-Branch NN,
+    Bayesian Hierarchical, XGBoost/GBDT, and Hybrid Stack Ensemble) for ANY arbitrary
+    feature list or modular combination of registered FeatureModules.
     """
-    results = {}
+    if registry is None:
+        registry = FEATURE_REGISTRY
+
     Y = df[TARGET_COLUMNS].to_numpy(dtype=float)
     pos_all = df["nfl_position"].values
     exp_all = np.maximum(1.0, df["career_games"].values)
@@ -1143,121 +961,137 @@ def train_and_evaluate_tiers(df, k=5, seed=42):
     rng.shuffle(indices)
     folds = np.array_split(indices, k)
 
-    for tier_name, feat_cols in FEATURE_TIERS.items():
-        X_df = df[feat_cols]
-        X_raw = X_df.to_numpy(dtype=float, na_value=np.nan)
-        phys_idx = [i for i, c in enumerate(feat_cols) if c not in MOVEMENT_FEATURES]
-        move_idx = [i for i, c in enumerate(feat_cols) if c in MOVEMENT_FEATURES]
+    X_df = df[feat_cols]
+    X_raw = X_df.to_numpy(dtype=float, na_value=np.nan)
+    phys_idx, move_idx = registry.get_branch_indices(feat_cols)
 
-        oof_nn = np.zeros_like(Y)
-        oof_bayes = np.zeros_like(Y)
-        oof_bayes_std = np.zeros_like(Y)
-        oof_xgb = np.zeros_like(Y)
+    oof_nn = np.zeros_like(Y)
+    oof_bayes = np.zeros_like(Y)
+    oof_bayes_std = np.zeros_like(Y)
+    oof_xgb = np.zeros_like(Y)
 
-        nn_models = []
-        bayes_models = []
-        xgb_models = []
+    nn_models = []
+    bayes_models = []
+    xgb_models = []
 
-        for f_i, val_idx in enumerate(folds):
-            train_mask = np.ones(n, dtype=bool)
-            train_mask[val_idx] = False
+    for f_i, val_idx in enumerate(folds):
+        train_mask = np.ones(n, dtype=bool)
+        train_mask[val_idx] = False
 
-            # 1. Dual-Branch Multi-Task NN
-            nn_m = DualBranchCombineNN(
-                phys_indices=phys_idx,
-                move_indices=move_idx,
-                n_targets=len(TARGET_COLUMNS),
-                seed=seed + f_i * 17,
-            ).fit(X_raw[train_mask], Y[train_mask])
-            oof_nn[val_idx] = nn_m.predict(X_raw[val_idx])
-            nn_models.append(nn_m)
+        nn_m = DualBranchCombineNN(
+            phys_indices=phys_idx,
+            move_indices=move_idx,
+            n_targets=len(TARGET_COLUMNS),
+            seed=seed + f_i * 17,
+        ).fit(X_raw[train_mask], Y[train_mask])
+        oof_nn[val_idx] = nn_m.predict(X_raw[val_idx])
+        nn_models.append(nn_m)
 
-            # 2. Bayesian Hierarchical Model
-            bay_m = MultiTargetBayesianHierarchicalModel(alpha_prior=55.0).fit(
-                X_raw[train_mask],
-                Y[train_mask],
-                pos_groups=pos_all[train_mask],
-                exposure_weights=exp_all[train_mask],
-            )
-            b_mean, b_std = bay_m.predict(X_raw[val_idx], pos_groups=pos_all[val_idx], return_std=True)
-            oof_bayes[val_idx] = b_mean
-            oof_bayes_std[val_idx] = b_std
-            bayes_models.append(bay_m)
+        bay_m = MultiTargetBayesianHierarchicalModel(alpha_prior=55.0).fit(
+            X_raw[train_mask],
+            Y[train_mask],
+            pos_groups=pos_all[train_mask],
+            exposure_weights=exp_all[train_mask],
+        )
+        b_mean, b_std = bay_m.predict(X_raw[val_idx], pos_groups=pos_all[val_idx], return_std=True)
+        oof_bayes[val_idx] = b_mean
+        oof_bayes_std[val_idx] = b_std
+        bayes_models.append(bay_m)
 
-            # 3. XGBoost / GBDT
-            xgb_m = MultiTargetXGBoostRegressor(seed=seed + f_i * 13).fit(X_raw[train_mask], Y[train_mask])
-            oof_xgb[val_idx] = xgb_m.predict(X_raw[val_idx])
-            xgb_models.append(xgb_m)
+        xgb_m = MultiTargetXGBoostRegressor(seed=seed + f_i * 13).fit(X_raw[train_mask], Y[train_mask])
+        oof_xgb[val_idx] = xgb_m.predict(X_raw[val_idx])
+        xgb_models.append(xgb_m)
 
-        # 4. Hybrid Stack Ensemble
-        oof_hybrid = 0.45 * oof_nn + 0.35 * oof_bayes + 0.20 * oof_xgb
+    oof_hybrid = 0.45 * oof_nn + 0.35 * oof_bayes + 0.20 * oof_xgb
 
-        oof_by_family = {
-            "Hybrid Stack Ensemble (NN + Bayesian + XGBoost)": oof_hybrid,
-            "Dual-Branch Multi-Task Neural Network": oof_nn,
-            "Bayesian Hierarchical Model (Partial Pooling + Credible Intervals)": oof_bayes,
-            "XGBoost / Gradient Boosted Trees (Native Missingness)": oof_xgb,
-        }
+    oof_by_family = {
+        "Hybrid Stack Ensemble (NN + Bayesian + XGBoost)": oof_hybrid,
+        "Dual-Branch Multi-Task Neural Network": oof_nn,
+        "Bayesian Hierarchical Model (Partial Pooling + Credible Intervals)": oof_bayes,
+        "XGBoost / Gradient Boosted Trees (Native Missingness)": oof_xgb,
+    }
 
-        all_fold_nn = np.stack([m.predict(X_raw) for m in nn_models], axis=0)
-        ensemble_std = all_fold_nn.std(axis=0)
+    all_fold_nn = np.stack([m.predict(X_raw) for m in nn_models], axis=0)
+    ensemble_std = all_fold_nn.std(axis=0)
 
-        # Compute 10th-percentile Floor and 90th-percentile Ceiling from Bayesian Posterior Predictive Distribution
-        # (z = ±1.2816 corresponds to 10th and 90th percentiles)
-        bayes_floor_10 = oof_bayes - 1.2816 * oof_bayes_std
-        bayes_floor_10[:, NON_NEGATIVE_MASK] = np.maximum(0.0, bayes_floor_10[:, NON_NEGATIVE_MASK])
-        bayes_ceil_90 = oof_bayes + 1.2816 * oof_bayes_std
+    bayes_floor_10 = oof_bayes - 1.2816 * oof_bayes_std
+    bayes_floor_10[:, NON_NEGATIVE_MASK] = np.maximum(0.0, bayes_floor_10[:, NON_NEGATIVE_MASK])
+    bayes_ceil_90 = oof_bayes + 1.2816 * oof_bayes_std
 
-        # Metrics across all 4 model families
-        metrics_by_family = {}
-        benchmark_rows = []
-        for fam_name, oof_mat in oof_by_family.items():
-            fam_metrics = []
-            for t_i, t_col in enumerate(TARGET_COLUMNS):
-                y_true = Y[:, t_i]
-                y_hat = oof_mat[:, t_i]
-                r, p = pearson_r_pval(y_true, y_hat)
-                rho, _ = spearman_rho_pval(y_true, y_hat)
-                mae = float(np.mean(np.abs(y_true - y_hat)))
-                rmse = float(np.sqrt(np.mean((y_true - y_hat) ** 2)))
-                item = {
-                    "model_family": fam_name,
-                    "target": t_col,
-                    "target_label": TARGET_LABELS[t_col],
-                    "r": r,
-                    "p_val": p,
-                    "spearman_rho": rho,
-                    "mae": mae,
-                    "rmse": rmse,
-                }
-                fam_metrics.append(item)
-                benchmark_rows.append(item)
-            metrics_by_family[fam_name] = pd.DataFrame(fam_metrics)
+    metrics_by_family = {}
+    benchmark_rows = []
+    for fam_name, oof_mat in oof_by_family.items():
+        fam_metrics = []
+        for t_i, t_col in enumerate(TARGET_COLUMNS):
+            y_true = Y[:, t_i]
+            y_hat = oof_mat[:, t_i]
+            r, p = pearson_r_pval(y_true, y_hat)
+            rho, _ = spearman_rho_pval(y_true, y_hat)
+            mae = float(np.mean(np.abs(y_true - y_hat)))
+            rmse = float(np.sqrt(np.mean((y_true - y_hat) ** 2)))
+            item = {
+                "model_family": fam_name,
+                "target": t_col,
+                "target_label": TARGET_LABELS[t_col],
+                "r": r,
+                "p_val": p,
+                "spearman_rho": rho,
+                "mae": mae,
+                "rmse": rmse,
+            }
+            fam_metrics.append(item)
+            benchmark_rows.append(item)
+        metrics_by_family[fam_name] = pd.DataFrame(fam_metrics)
 
-        importances = compute_feature_importances(nn_models, X_df, feat_cols)
+    importances = compute_feature_importances(nn_models, X_df, feat_cols, registry=registry)
 
-        results[tier_name] = {
-            "feature_cols": feat_cols,
-            "models": nn_models,
-            "nn_models": nn_models,
-            "bayes_models": bayes_models,
-            "xgb_models": xgb_models,
-            "oof_preds": oof_hybrid,
-            "oof_by_family": oof_by_family,
-            "ensemble_std": ensemble_std,
-            "bayes_std": oof_bayes_std,
-            "bayes_floor_10": bayes_floor_10,
-            "bayes_ceil_90": bayes_ceil_90,
-            "metrics_df": metrics_by_family["Hybrid Stack Ensemble (NN + Bayesian + XGBoost)"],
-            "metrics_by_family": metrics_by_family,
-            "benchmark_df": pd.DataFrame(benchmark_rows),
-            "importances_df": importances,
-        }
+    return {
+        "module_ids": list(module_ids) if module_ids is not None else [],
+        "feature_cols": list(feat_cols),
+        "models": nn_models,
+        "nn_models": nn_models,
+        "bayes_models": bayes_models,
+        "xgb_models": xgb_models,
+        "oof_preds": oof_hybrid,
+        "oof_by_family": oof_by_family,
+        "ensemble_std": ensemble_std,
+        "bayes_std": oof_bayes_std,
+        "bayes_floor_10": bayes_floor_10,
+        "bayes_ceil_90": bayes_ceil_90,
+        "metrics_df": metrics_by_family["Hybrid Stack Ensemble (NN + Bayesian + XGBoost)"],
+        "metrics_by_family": metrics_by_family,
+        "benchmark_df": pd.DataFrame(benchmark_rows),
+        "importances_df": importances,
+    }
 
+
+def train_and_evaluate_module_selection(df, module_ids, registry=None, k=5, seed=42):
+    """Convenience helper to train & evaluate any custom combination of registered FeatureModules."""
+    if registry is None:
+        registry = FEATURE_REGISTRY
+    feat_cols = registry.get_feature_list(module_ids)
+    return train_and_evaluate_feature_set(df, feat_cols, module_ids=module_ids, registry=registry, k=k, seed=seed)
+
+
+def train_and_evaluate_tiers(df, registry=None, k=5, seed=42):
+    """
+    Trains 5-Fold Cross-Validated ensembles across all Preset Feature Tiers defined in
+    `PRESET_MODULE_TIERS` and all 11 Targets.
+    """
+    if registry is None:
+        registry = FEATURE_REGISTRY
+    results = {}
+    for tier_name, mod_ids in PRESET_MODULE_TIERS.items():
+        feat_cols = registry.get_feature_list(mod_ids)
+        results[tier_name] = train_and_evaluate_feature_set(
+            df, feat_cols, module_ids=mod_ids, registry=registry, k=k, seed=seed
+        )
     return results
 
 
-def compute_feature_importances(models, X_df, feat_cols):
+def compute_feature_importances(models, X_df, feat_cols, registry=None):
+    if registry is None:
+        registry = FEATURE_REGISTRY
     X_raw = X_df.to_numpy(dtype=float, na_value=np.nan)
     rows = []
 
@@ -1275,11 +1109,7 @@ def compute_feature_importances(models, X_df, feat_cols):
         pred_minus = np.mean([m.predict(X_minus) for m in models], axis=0)
         delta = np.mean(pred_plus - pred_minus, axis=0)
 
-        cat = (
-            "Movement Tracking"
-            if col in MOVEMENT_FEATURES
-            else ("NGS Combine Score" if col in NGS_PRE_DRAFT_FEATURES else "Combine Physical")
-        )
+        cat = registry.get_feature_category(col)
         row = {"feature": col, "category": cat}
         for t_i, t_col in enumerate(TARGET_COLUMNS):
             row[f"effect_{t_col}"] = float(delta[t_i])
@@ -1609,13 +1439,13 @@ if __name__ == "__main__":
     print(f"Loaded {len(df)} skill-position players and {len(player_games_df)} player-games.")
 
     tier_results = train_and_evaluate_tiers(df, k=5, seed=42)
-    t2 = tier_results["Tier 2: Full End-of-Combine Package (Physical + Movement + Combine NGS Scores)"]
-    print("\n" + "=" * 95)
-    print("5-FOLD CV BENCHMARK (Tier 2: Full End-of-Combine Package — Hybrid Stack Ensemble)")
-    print("=" * 95)
-    m_df = t2["metrics_df"].copy()
-    m_df["r"] = m_df["r"].round(3)
-    m_df["p_val"] = m_df["p_val"].round(4)
-    m_df["spearman_rho"] = m_df["spearman_rho"].round(3)
-    m_df["mae"] = m_df["mae"].round(3)
-    print(m_df[["target_label", "r", "p_val", "spearman_rho", "mae"]].to_string(index=False))
+    for t_name, t_res in tier_results.items():
+        print("\n" + "=" * 95)
+        print(f"5-FOLD CV BENCHMARK ({t_name} — {len(t_res['feature_cols'])} features, Hybrid Stack Ensemble)")
+        print("=" * 95)
+        m_df = t_res["metrics_df"].copy()
+        m_df["r"] = m_df["r"].round(3)
+        m_df["p_val"] = m_df["p_val"].round(4)
+        m_df["spearman_rho"] = m_df["spearman_rho"].round(3)
+        m_df["mae"] = m_df["mae"].round(3)
+        print(m_df[["target_label", "r", "p_val", "spearman_rho", "mae"]].to_string(index=False))

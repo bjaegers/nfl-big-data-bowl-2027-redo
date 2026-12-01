@@ -81,10 +81,16 @@ nav_choice = st.sidebar.radio(
 )
 
 @st.cache_resource
-def load_skill_nn_bundle(schema_version: str = "v4_knn_comps"):
+def load_skill_nn_bundle(schema_version: str = "v5_modular_bio_conf"):
     df_players, df_games, df_tracking = spnn.build_skill_position_dataset(con)
     tier_results = spnn.train_and_evaluate_tiers(df_players, k=5, seed=42)
     return df_players, df_games, df_tracking, tier_results
+
+
+@st.cache_resource
+def load_custom_module_result(module_ids_tuple: tuple, schema_version: str = "v5_modular_bio_conf"):
+    df_players, _, _, _ = load_skill_nn_bundle(schema_version)
+    return spnn.train_and_evaluate_module_selection(df_players, list(module_ids_tuple), k=5, seed=42)
 
 # -------------------------------------------------------------
 # SIDEBAR: TABLE & COLUMN EXPLORER
@@ -406,7 +412,7 @@ elif nav_choice == "🧠 Skill Position Neural Net & Clutch Projector":
     )
 
     with st.spinner("Training 5-Fold Ensembles (Dual-Branch NN + Bayesian Hierarchical + XGBoost/GBDT)..."):
-        df_players, df_games, df_tracking, tier_results = load_skill_nn_bundle("v4_knn_comps")
+        df_players, df_games, df_tracking, tier_results = load_skill_nn_bundle("v5_modular_bio_conf")
 
     top_c1, top_c2 = st.columns([1.15, 1])
     with top_c1:
@@ -425,11 +431,37 @@ elif nav_choice == "🧠 Skill Position Neural Net & Clutch Projector":
         selected_tier = st.selectbox(
             "🎚️ Select End-of-Combine Feature Tier:",
             tier_names,
-            index=1,
+            index=len(tier_names) - 1,
             help="All models strictly use information available at the conclusion of the NFL Combine (no draft round or draft pick used).",
         )
 
+    # Modular Feature Builder: mix & match any subset of registered FeatureModules live
     active_res = tier_results[selected_tier]
+    active_tier_label = selected_tier
+    with st.expander("🧩 Modular Feature Builder (Mix & Match Granularity Blocks)", expanded=False):
+        st.caption(
+            "Powered by `feature_modules.FeatureRegistry`: enable or disable any registered feature block to run a live "
+            "5-fold cross-validation ablation (e.g., test adding or removing 10 Hz Movement Tracking or Bio/Conference context)."
+        )
+        all_mod_ids = spnn.FEATURE_REGISTRY.module_ids
+        mod_labels = {m.module_id: f"{m.display_name} ({len(m.features)} feats — {m.granularity})" for m in spnn.FEATURE_REGISTRY.modules}
+        preset_mods = spnn.PRESET_MODULE_TIERS[selected_tier]
+        chosen_mods = st.multiselect(
+            "Active Feature Modules:",
+            options=all_mod_ids,
+            default=preset_mods,
+            format_func=lambda mid: mod_labels[mid],
+            key=f"mod_select_{selected_tier}",
+        )
+        if len(chosen_mods) == 0:
+            st.warning("Select at least one feature module. Falling back to the selected preset tier.")
+        elif set(chosen_mods) != set(preset_mods):
+            with st.spinner(f"Training 5-Fold Multi-Model Suite on custom modules: {chosen_mods}..."):
+                active_res = load_custom_module_result(tuple(sorted(chosen_mods)), "v5_modular_bio_conf")
+                active_tier_label = "Custom Modular Mix: " + " + ".join(chosen_mods)
+            st.success(f"Active custom feature set: **{len(active_res['feature_cols'])} features** across `{', '.join(chosen_mods)}`.")
+
+    selected_tier = active_tier_label
     oof_preds = active_res["oof_by_family"][selected_model_family]
     fold_stds = active_res["ensemble_std"]
     bayes_std = active_res["bayes_std"]
@@ -1091,13 +1123,23 @@ elif nav_choice == "🧠 Skill Position Neural Net & Clutch Projector":
             w_centrip = st.slider("Route Centripetal Cut Accel (yd/s²):", 5.0, 22.0, float(round(_med("trroute_max_centrip", 12.5) * 4) / 4), 0.25)
 
         with w_c3:
-            st.markdown("#### 📊 Explosiveness & Combine NGS Scores")
+            st.markdown("#### 📊 Bio, Conference & Combine NGS Scores")
+            w_age = st.slider("Age at Combine (years — Breakout Proxy):", 20.5, 25.5, float(round(_med("age_at_combine", 22.7), 1)), 0.1)
+            w_conf_label = st.selectbox(
+                "College Conference Tier:",
+                ["Power Conference (SEC / Big Ten)", "Power Conference (ACC / Big 12 / Pac-12 / ND)", "Group of 5 (AAC / MWC / C-USA / MAC / SBC)", "FCS / Small School"],
+                index=0,
+            )
             w_vert = st.slider("Vertical Jump (inches):", 28.0, 44.0, float(round(_med("vertical", 36.0) * 2) / 2), 0.5)
             w_broad = st.slider("Broad Jump (inches):", 108.0, 140.0, float(round(_med("broad_jump", 123.0))), 1.0)
             w_ten = st.slider("10-Yard Split (s):", 1.44, 1.75, float(round(_med("ten_yd_split", 1.54), 2)), 0.01)
             w_ngs_prod = st.slider("NGS Combine College Production Score:", 50.0, 99.0, float(round(_med("ngs_college_production_score", 76.0))), 1.0)
             w_ngs_ath = st.slider("NGS Combine Athleticism Score:", 50.0, 99.0, float(round(_med("ngs_athleticism_score", 78.0))), 1.0)
             w_ngs_fin = st.slider("NGS Combine Final Score:", 50.0, 99.0, float(round(_med("ngs_final_score", 77.0))), 1.0)
+
+        w_is_p5 = 1.0 if "Power Conference" in w_conf_label else 0.0
+        w_is_sec_b10 = 1.0 if "SEC / Big Ten" in w_conf_label else 0.0
+        w_conf_tier = 3.0 if w_is_p5 == 1.0 else (2.0 if "Group of 5" in w_conf_label else 1.0)
 
         slider_query_dict = {
             "is_wr": 1.0 if w_pos == "WR" else 0.0,
@@ -1127,9 +1169,15 @@ elif nav_choice == "🧠 Skill Position Neural Net & Clutch Projector":
             "trroute_max_s": w_route_max_s,
             "trroute_max_centrip": w_centrip,
             "route_to_40_speed_ratio": w_route_max_s / max(7.0, _med("tr40_max_s", 9.8)),
+            "age_at_combine": w_age,
+            "is_young_prospect": 1.0 if w_age < 22.0 else 0.0,
+            "is_power_conf": w_is_p5,
+            "is_sec_bigten": w_is_sec_b10,
+            "conf_tier": w_conf_tier,
             "ngs_college_production_score": w_ngs_prod,
             "ngs_athleticism_score": w_ngs_ath,
             "ngs_final_score": w_ngs_fin,
+            "age_adj_production": w_ngs_prod / max(1.5, w_age - 18.0),
         }
 
         full_custom_dict, comps_df, knn_consensus = spnn.find_nearest_neighbor_comps(
@@ -1299,12 +1347,13 @@ elif nav_choice == "📖 Methodology, EDA & Ensembling":
     )
 
     with st.spinner("Loading dataset & 5-fold cross-validation diagnostics..."):
-        df_players, df_games, df_tracking, tier_results = load_skill_nn_bundle("v4_knn_comps")
+        df_players, df_games, df_tracking, tier_results = load_skill_nn_bundle("v5_modular_bio_conf")
 
-    t1_name = "Tier 1: Pure Combine Physical + Movement Tracking"
-    t2_name = "Tier 2: Full End-of-Combine Package (Physical + Movement + Combine NGS Scores)"
+    tier_keys = list(spnn.FEATURE_TIERS.keys())
+    t1_name, t2_name, t3_name = tier_keys[0], tier_keys[1], tier_keys[2]
     t1_res = tier_results[t1_name]
     t2_res = tier_results[t2_name]
+    t3_res = tier_results[t3_name]
 
     m_tab1, m_tab2, m_tab3, m_tab4, m_tab5, m_tab6 = st.tabs([
         "1️⃣ EDA & Data Audit",
@@ -1407,18 +1456,14 @@ elif nav_choice == "📖 Methodology, EDA & Ensembling":
             key="eda_corr_target",
         )
         eda_rows = []
-        for f_col in spnn.FEATURE_TIERS[t2_name]:
+        for f_col in spnn.FEATURE_TIERS[t3_name]:
             if f_col in ("is_wr", "is_te"):
                 continue
             valid = df_players[[f_col, eda_target]].dropna()
             if len(valid) < 20:
                 continue
             r_v, p_v = spnn.pearson_r_pval(valid[f_col], valid[eda_target])
-            cat_v = (
-                "Movement Tracking"
-                if f_col in spnn.MOVEMENT_FEATURES
-                else ("NGS Combine Score" if f_col in spnn.NGS_PRE_DRAFT_FEATURES else "Combine Physical")
-            )
+            cat_v = spnn.FEATURE_REGISTRY.get_feature_category(f_col)
             eda_rows.append({"Feature": f_col, "Category": cat_v, "N": len(valid), "Pearson r": round(r_v, 3), "p-value": round(p_v, 4), "|r|": abs(r_v)})
         eda_corr_df = pd.DataFrame(eda_rows).sort_values("|r|", ascending=False).head(15)
         fig_eda_c = px.bar(
@@ -1437,24 +1482,29 @@ elif nav_choice == "📖 Methodology, EDA & Ensembling":
     # SECTION 2: ENGINEERED FEATURES & TARGET VARIABLES
     # =========================================================
     with m_tab2:
-        st.subheader("2️⃣ Engineered Variables & Target Variable Definitions")
+        st.subheader("2️⃣ Modular Feature Architecture & Target Variable Definitions")
         st.markdown(
-            "We engineer **61 strictly End-of-Combine input features** organized into two selectable tiers—**Tier 1 (58 pure physical + movement features)** "
-            "and **Tier 2 (61 full End-of-Combine features including Combine NGS scores)**—to predict **11 NFL outcome targets**."
+            "Features are organized into **pluggable, self-contained Feature Modules** via `feature_modules.FeatureRegistry` "
+            "(**67 strictly End-of-Combine features** across **4 active modules**). New granularities—such as external college "
+            "career box scores, Dominator Rating, Breakout Age, or individual route-tree tracking splits—can be added with a single "
+            "`registry.register(...)` call without changing any downstream model code."
         )
+        st.markdown("### 🧩 Active Modular Feature Registry (`feature_modules.py`)")
+        st.dataframe(spnn.FEATURE_REGISTRY.summary_dataframe(df_players), width="stretch", hide_index=True)
 
-        st.markdown("### A. Engineered Combine & Movement Variables")
+        st.markdown("### A. Engineered End-of-Combine Variables")
         fe_c1, fe_c2 = st.columns(2)
         with fe_c1:
-            st.markdown("#### 📏 Derived Physical & Athletic Indices (19 Features)")
+            st.markdown("#### 📏 Physical, Bio/Conference & NGS Modules (28 Features)")
             st.latex(r"\text{BMI} = \frac{703 \cdot \text{Weight}}{\text{Height}^2}, \qquad \text{Speed Score} = \frac{200 \cdot \text{Weight}}{t_{40}^{4}}")
-            st.latex(r"\text{Burst} = \text{Vert} + \text{Broad}, \quad \text{Agility} = t_{\text{3-Cone}} + t_{\text{Shuttle}}, \quad \text{Catch Radius} = \text{Arm} + \text{Wing} + \text{Hand}")
+            st.latex(r"\text{Age-Adj Production} = \frac{\text{NGS College Prod}}{\max(1.5,\; \text{Age}_{\text{Combine}} - 18)}")
             phys_table = pd.DataFrame([
                 {"Feature Group": "Position Indicators", "Variables": "`is_wr`, `is_te`", "Scouting Purpose": "Allows shared models to separate WR vs. TE/RB baselines"},
                 {"Feature Group": "Frame & Catch Radius", "Variables": "`combine_height`, `combine_weight`, `bmi`, `hand_size`, `arm_length`, `wing_span`, `catch_radius`", "Scouting Purpose": "Contested-catch security, Q4 efficiency step-up, alignment role"},
                 {"Feature Group": "Linear Speed & Burst", "Variables": "`ten_yd_split`, `forty`, `speed_score`, `vertical`, `broad_jump`, `burst_score`, `bench_reps`", "Scouting Purpose": "Size-adjusted speed & explosive lower-body power"},
                 {"Feature Group": "Change of Direction", "Variables": "`three_cone`, `short_shuttle`, `agility_score`", "Scouting Purpose": "Short-area separation & 3rd/4th-down money-down conversion skill"},
-                {"Feature Group": "Combine NGS Scores (Tier 2)", "Variables": "`ngs_athleticism_score`, `ngs_college_production_score`, `ngs_final_score`", "Scouting Purpose": "Pre-draft production & athletic composite scores published at Combine"},
+                {"Feature Group": "Bio & Conference (Tier 2+)", "Variables": "`age_at_combine`, `is_young_prospect`, `is_power_conf`, `is_sec_bigten`, `conf_tier`", "Scouting Purpose": "Early-declare youth breakout proxy (`r = -0.337` w/ Gravity) & small-school survivorship signal (`100%` BDB coverage)"},
+                {"Feature Group": "Combine NGS & Age-Adj (Tier 3)", "Variables": "`ngs_athleticism_score`, `ngs_college_production_score`, `ngs_final_score`, `age_adj_production`", "Scouting Purpose": "Pre-draft production & age-adjusted breakout proxy (`r = +0.481` w/ Target EPA+)"},
             ])
             st.dataframe(phys_table, width="stretch", hide_index=True)
 
@@ -1601,26 +1651,27 @@ elif nav_choice == "📖 Methodology, EDA & Ensembling":
                 """
             )
 
-        st.markdown("#### 📊 Live Validation Ablation: Tier 1 (Pure Physical + Movement) vs. Tier 2 (+ Combine NGS Scores)")
+        st.markdown("#### 📊 Live 3-Tier Modular Ablation: Tier 1 (Pure Combine + Movement) → Tier 2 (+ Bio & Conference) → Tier 3 (+ NGS & Age-Adj Production)")
         ablation_rows = []
         for t_col in spnn.TARGET_COLUMNS:
             m1 = t1_res["metrics_df"][t1_res["metrics_df"]["target"] == t_col].iloc[0]
             m2 = t2_res["metrics_df"][t2_res["metrics_df"]["target"] == t_col].iloc[0]
+            m3 = t3_res["metrics_df"][t3_res["metrics_df"]["target"] == t_col].iloc[0]
             ablation_rows.append({
                 "Target Dimension": spnn.TARGET_LABELS[t_col],
-                "Tier 1 r (Pure Combine + Movement)": round(float(m1["r"]), 3),
-                "Tier 1 p-val": round(float(m1["p_val"]), 4),
-                "Tier 2 r (+ Combine NGS)": round(float(m2["r"]), 3),
-                "Tier 2 p-val": round(float(m2["p_val"]), 4),
-                "Tier 2 Spearman ρ": round(float(m2["spearman_rho"]), 3),
-                "Tier 2 MAE": round(float(m2["mae"]), 3),
-                "Δ r Lift (Tier 2 - Tier 1)": round(float(m2["r"] - m1["r"]), 3),
+                "Tier 1 r (Physical + Move)": round(float(m1["r"]), 3),
+                "Tier 2 r (+ Bio & Conf)": round(float(m2["r"]), 3),
+                "Tier 3 r (+ NGS & Age-Adj)": round(float(m3["r"]), 3),
+                "Tier 3 p-val": round(float(m3["p_val"]), 4),
+                "Tier 3 Spearman ρ": round(float(m3["spearman_rho"]), 3),
+                "Δ Lift (T2 - T1)": round(float(m2["r"] - m1["r"]), 3),
+                "Δ Lift (T3 - T1)": round(float(m3["r"] - m1["r"]), 3),
             })
         ab_df = pd.DataFrame(ablation_rows)
 
         ab_melt = ab_df.melt(
             id_vars=["Target Dimension"],
-            value_vars=["Tier 1 r (Pure Combine + Movement)", "Tier 2 r (+ Combine NGS)"],
+            value_vars=["Tier 1 r (Physical + Move)", "Tier 2 r (+ Bio & Conf)", "Tier 3 r (+ NGS & Age-Adj)"],
             var_name="Feature Tier",
             value_name="5-Fold Out-of-Sample Pearson r",
         )
@@ -1630,7 +1681,7 @@ elif nav_choice == "📖 Methodology, EDA & Ensembling":
             y="5-Fold Out-of-Sample Pearson r",
             color="Feature Tier",
             barmode="group",
-            title="5-Fold Out-of-Sample Signal Lift: Pure Physical + Movement Tracking (Tier 1) vs. Full End-of-Combine Package (Tier 2)",
+            title="5-Fold Out-of-Sample Modular Ablation Across All 3 End-of-Combine Feature Tiers",
         )
         fig_ab.update_layout(height=420, xaxis_tickangle=-25)
         st.plotly_chart(fig_ab, use_container_width=True)
@@ -1669,7 +1720,7 @@ elif nav_choice == "📖 Methodology, EDA & Ensembling":
         # Live Inter-Model Prediction Correlation Heatmap & Ensemble Gain Analysis
         ens_tier = st.radio(
             "Inspect Ensembling Diagnostics For Feature Tier:",
-            [t2_name, t1_name],
+            [t3_name, t2_name, t1_name],
             horizontal=True,
             key="ens_tier_sel",
         )
