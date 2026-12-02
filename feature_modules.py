@@ -417,6 +417,45 @@ def build_combine_ngs_module(con, df: pd.DataFrame) -> pd.DataFrame:
 
 
 # ---------------------------------------------------------------------------
+# MODULE 5: External Public College Career Stats (SportsDataverse / cfbfastR)
+# 100% Free Public Data (BDB-2027 Section 6 Compliant, strictly season < draft_year)
+# Curated 8 high-signal, low-collinearity college analytics features
+# (All 20 raw college metrics remain queryable in DuckDB table `college_career_stats`)
+# ---------------------------------------------------------------------------
+COLLEGE_CAREER_FEATURES = [
+    "cfb_peak_ypg",
+    "cfb_final_ypg",
+    "cfb_peak_yptpa",
+    "cfb_peak_epa_game",
+    "cfb_peak_yds_share",
+    "cfb_peak_dominator",
+    "cfb_career_tds",
+    "cfb_breakout_age",
+]
+
+
+def build_college_career_module(con, df: pd.DataFrame) -> pd.DataFrame:
+    out_df = df.copy()
+    tbl_exists = (
+        con.execute(
+            "SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = 'main' AND table_name = 'college_career_stats';"
+        ).fetchone()[0]
+        > 0
+    )
+    if not tbl_exists:
+        for col in COLLEGE_CAREER_FEATURES:
+            out_df[col] = np.nan
+        return out_df
+    cfb_df = con.execute("SELECT * FROM college_career_stats;").df()
+    keep_cols = ["nfl_id"] + [c for c in COLLEGE_CAREER_FEATURES if c in cfb_df.columns]
+    # Avoid duplicate columns if re-run
+    drop_existing = [c for c in keep_cols if c != "nfl_id" and c in out_df.columns]
+    if drop_existing:
+        out_df = out_df.drop(columns=drop_existing)
+    return out_df.merge(cfb_df[keep_cols], on="nfl_id", how="left")
+
+
+# ---------------------------------------------------------------------------
 # Default Built-In Registry & Preset Feature Tiers
 # ---------------------------------------------------------------------------
 def create_default_registry() -> FeatureRegistry:
@@ -469,6 +508,19 @@ def create_default_registry() -> FeatureRegistry:
             builder=build_combine_ngs_module,
         )
     )
+    reg.register(
+        FeatureModule(
+            module_id="college_career_stats",
+            display_name="College Career Receiving, Dominator, YPTPA & Recruiting",
+            granularity="College Career Seasons (Public)",
+            branch="physical",
+            category="College Career Stats",
+            description="SportsDataverse/cfbfastR pre-Combine college stats (2018-2024): Career/Final Yds & EPA, Dominator Rating, Yards Market Share, YPTPA, Breakout Age, and 247Sports Recruiting Grade (97.3% FBS match).",
+            features=COLLEGE_CAREER_FEATURES,
+            builder=build_college_career_module,
+            requires_external_data=True,
+        )
+    )
     return reg
 
 
@@ -484,10 +536,17 @@ PRESET_MODULE_TIERS: Dict[str, List[str]] = {
         "combine_movement",
         "player_bio_conference",
     ],
-    "Tier 3: Full End-of-Combine Package (+ NGS & Age-Adj Production)": [
+    "Tier 3: Full BDB End-of-Combine (+ NGS & Age-Adj Production)": [
         "combine_physical",
         "combine_movement",
         "player_bio_conference",
         "combine_ngs",
+    ],
+    "Tier 4: Full Pre-Draft Package (+ Public College Career Stats & Breakout Age)": [
+        "combine_physical",
+        "combine_movement",
+        "player_bio_conference",
+        "combine_ngs",
+        "college_career_stats",
     ],
 }

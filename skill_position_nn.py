@@ -459,6 +459,7 @@ PHYSICAL_FEATURES = fm.COMBINE_PHYSICAL_FEATURES
 MOVEMENT_FEATURES = fm.COMBINE_MOVEMENT_FEATURES
 BIO_CONFERENCE_FEATURES = fm.PLAYER_BIO_CONFERENCE_FEATURES
 NGS_PRE_DRAFT_FEATURES = fm.COMBINE_NGS_FEATURES
+COLLEGE_CAREER_FEATURES = fm.COLLEGE_CAREER_FEATURES
 
 FEATURE_REGISTRY = fm.DEFAULT_REGISTRY
 PRESET_MODULE_TIERS = fm.PRESET_MODULE_TIERS
@@ -540,13 +541,13 @@ class DualBranchCombineNN:
         self.epochs = epochs
         self.seed = seed
 
-        self.col_medians = None
-        self.x_mean = None
-        self.x_std = None
-        self.y_mean = None
-        self.y_std = None
-        self.input_scale = None
-        self.params = {}
+        self.col_medians: np.ndarray = np.array([], dtype=float)
+        self.x_mean: np.ndarray = np.array([], dtype=float)
+        self.x_std: np.ndarray = np.array([], dtype=float)
+        self.y_mean: np.ndarray = np.array([], dtype=float)
+        self.y_std: np.ndarray = np.array([], dtype=float)
+        self.input_scale: np.ndarray = np.array([], dtype=float)
+        self.params: dict = {}
 
     @staticmethod
     def _silu(z):
@@ -712,14 +713,14 @@ class MultiTargetBayesianHierarchicalModel:
 
     def __init__(self, alpha_prior=55.0):
         self.alpha_prior = alpha_prior
-        self.col_medians = None
-        self.x_mean = None
-        self.x_std = None
-        self.global_means = None
-        self.group_priors = {}
-        self.post_covs = []
-        self.beta_posts = []
-        self.sigma2s = []
+        self.col_medians: np.ndarray = np.array([], dtype=float)
+        self.x_mean: np.ndarray = np.array([], dtype=float)
+        self.x_std: np.ndarray = np.array([], dtype=float)
+        self.global_means: np.ndarray = np.array([], dtype=float)
+        self.group_priors: dict = {}
+        self.post_covs: list = []
+        self.beta_posts: list = []
+        self.sigma2s: list = []
 
     def fit(self, X, Y, pos_groups=None, exposure_weights=None):
         X = np.asarray(X, dtype=float).copy()
@@ -728,7 +729,10 @@ class MultiTargetBayesianHierarchicalModel:
         n_targets = Y.shape[1]
 
         if pos_groups is None:
-            pos_groups = np.where(X[:, 0] > 0.5, "WR", np.where(X[:, 1] > 0.5, "TE", "RB"))
+            if d >= 2:
+                pos_groups = np.where(X[:, 0] > 0.5, "WR", np.where(X[:, 1] > 0.5, "TE", "RB"))
+            else:
+                pos_groups = np.full(n, "WR", dtype=object)
         if exposure_weights is None:
             exposure_weights = np.ones(n)
         w = np.clip(exposure_weights / np.mean(exposure_weights), 0.25, 2.0)
@@ -817,7 +821,7 @@ class _PureXGBTree:
         self.reg_lambda = reg_lambda
         self.colsample = colsample
         self.rng = rng if rng is not None else np.random.default_rng(42)
-        self.tree = None
+        self.tree: dict = {}
 
     def _fit_node(self, X, g, depth):
         n, d = X.shape
@@ -898,8 +902,8 @@ class MultiTargetXGBoostRegressor:
         self.subsample = subsample
         self.colsample = colsample
         self.seed = seed
-        self.base_preds = None
-        self.target_trees = []
+        self.base_preds: np.ndarray = np.array([], dtype=float)
+        self.target_trees: list = []
 
     def fit(self, X, Y):
         X = np.asarray(X, dtype=float)
@@ -1273,7 +1277,10 @@ def predict_custom_prospect(tier_res_Or_models, feat_cols, custom_feature_dict):
         nn_mean = nn_folds.mean(axis=0)
         nn_std = nn_folds.std(axis=0)
 
-        bay_outs = [m.predict(x_vec, return_std=True) for m in bayes_models]
+        bay_pos = np.array(
+            ["WR" if custom_feature_dict.get("is_wr", 0.0) > 0.5 else ("TE" if custom_feature_dict.get("is_te", 0.0) > 0.5 else "RB")]
+        )
+        bay_outs = [m.predict(x_vec, pos_groups=bay_pos, return_std=True) for m in bayes_models]
         bay_mean = np.mean([o[0][0] for o in bay_outs], axis=0)
         bay_std = np.mean([o[1][0] for o in bay_outs], axis=0)
 
