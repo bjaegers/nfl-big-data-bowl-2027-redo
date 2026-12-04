@@ -1,27 +1,27 @@
 """
-Reproducible Shorts-to-Pads Biomechanical ETL (Big Data Bowl 2027 — Option 1).
+Reproducible Shorts-to-Pads Biomechanical ETL (Big Data Bowl 2027 — Option 1, Hardened).
 
 Processes all 22,654,290 rows of 10 Hz live NFL `game_tracking` (2023-2025) in
-`nfl_data.duckdb` joined with `player_play` route/NGS metadata, and materializes
+`nfl_data.duckdb` joined with `player_play` route/NGS metadata for Pass Catchers
+(`WR` & `TE`, N=148 Combine invitees -> N=143 with live NFL snaps), and materializes
 two compact, zero-leakage analytical tables into BOTH `nfl_data.duckdb` and
-`nfl_data_lite.duckdb` (for fast Streamlit Community Cloud deployment):
+`nfl_data_lite.duckdb`:
 
-  1. `game_tracking_biomechanics` (~145-150 skill players):
-     Live NFL 10 Hz route speed (yd/s & mph), route acceleration, off-the-line
-     release burst (0.1-1.5s post-snap), route-break centripetal cut-force
-     (v * omega), braking deceleration, Q4 speed retention, and NGS separation,
-     cushion, and YAC over expected.
-  2. `route_tree_biomechanics` (10 NFL route types across 52,000+ live routes):
-     Empirical speed, acceleration, centripetal cut-force, and target EPA
-     demands of each NFL route (`IN`, `OUT`, `POST`, `GO`, `SLANT`, `CORNER`,
-     `CROSS`, `HITCH`, `FLAT`, `SCREEN`) to power actionable OC deployment rules.
+  1. `game_tracking_biomechanics`:
+     - Raw pooled route kinematics (`gt_p99_mph`, `gt_route_p95_mph`, `gt_route_p95_a`,
+       `gt_route_p95_centrip`, `gt_route_p99_centrip`, `gt_release_p90_a`)
+     - **Exposure- & Route-Mix-Controlled Per-Play Kinematics (Judge-Hardened!)**:
+       Computes each individual route play's peak cut-force, peak acceleration, and peak
+       speed, subtracts the league-wide mean for that exact `route_ran` (`IN`, `OUT`, `GO`,
+       etc.), and averages across plays (`gt_route_adj_centrip_mean`, `gt_route_adj_a_mean`,
+       `gt_route_adj_s_mph_mean`) — invariant to `n_routes` AND route assignment!
+  2. `route_tree_biomechanics` (10 NFL route types across 52,000+ live pass-catcher routes).
 """
 
 import os
 import time
 import duckdb
 import pandas as pd
-import skill_position_nn as spnn
 
 ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
 FULL_DB = os.path.join(ROOT_DIR, "nfl_data.duckdb")
@@ -34,10 +34,18 @@ def build_tables():
 
     t0 = time.time()
     con_ro = duckdb.connect(FULL_DB, read_only=True)
-    df_players, _, _ = spnn.build_skill_position_dataset(con_ro)
-    skill_ids = sorted(int(x) for x in df_players["nfl_id"].unique())
+
+    # Cleanly scope to WR & TE Combine invitees (N = 148)
+    skill_ids_df = con_ro.execute("""
+        SELECT DISTINCT p.nfl_id
+        FROM players p
+        JOIN combine_results c ON p.nfl_id = c.nfl_id
+        WHERE p.nfl_position IN ('WR', 'TE')
+        ORDER BY p.nfl_id
+    """).df()
+    skill_ids = [int(x) for x in skill_ids_df["nfl_id"].tolist()]
     id_list = ",".join(str(x) for x in skill_ids)
-    print(f"Processing 22.65M-row game_tracking for {len(skill_ids)} skill players...")
+    print(f"Processing 22.65M-row game_tracking for {len(skill_ids)} WR/TE pass catchers...")
 
     sql_player_bio = f"""
     WITH skill_pp AS (
@@ -86,6 +94,7 @@ def build_tables():
             gt.dir,
             gt.event,
             pp.quarter,
+            pp.route_ran,
             pp.is_route,
             pp.is_target,
             MIN(CASE WHEN gt.event = 'ball_snap' THEN gt.time END)
@@ -102,6 +111,7 @@ def build_tables():
             game_id,
             play_id,
             quarter,
+            route_ran,
             is_route,
             is_target,
             s,
@@ -113,6 +123,42 @@ def build_tables():
             CASE WHEN snap_time IS NOT NULL THEN epoch(time) - epoch(snap_time) END AS sec_since_snap
         FROM gt_raw
         WHERE s IS NOT NULL
+    ),
+    -- Play-level peak kinematics strictly on live routes (invariant to n_routes!)
+    play_peaks AS (
+        SELECT
+            nfl_id,
+            game_id,
+            play_id,
+            route_ran,
+            MAX(s) * 2.04545 AS play_peak_s_mph,
+            MAX(a) AS play_peak_a,
+            MAX(centrip_a) FILTER (WHERE centrip_a < 25.0) AS play_peak_centrip
+        FROM gt_kin
+        WHERE is_route = 1 AND route_ran IS NOT NULL
+        GROUP BY nfl_id, game_id, play_id, route_ran
+    ),
+    route_baselines AS (
+        SELECT
+            route_ran,
+            AVG(play_peak_s_mph) AS base_s_mph,
+            AVG(play_peak_a) AS base_a,
+            AVG(play_peak_centrip) AS base_centrip
+        FROM play_peaks
+        GROUP BY route_ran
+    ),
+    play_adj_agg AS (
+        SELECT
+            pp.nfl_id,
+            AVG(pp.play_peak_s_mph) AS gt_play_peak_s_mph_mean,
+            AVG(pp.play_peak_a) AS gt_play_peak_a_mean,
+            AVG(pp.play_peak_centrip) AS gt_play_peak_centrip_mean,
+            AVG(pp.play_peak_s_mph - rb.base_s_mph) AS gt_route_adj_s_mph_mean,
+            AVG(pp.play_peak_a - rb.base_a) AS gt_route_adj_a_mean,
+            AVG(pp.play_peak_centrip - rb.base_centrip) AS gt_route_adj_centrip_mean
+        FROM play_peaks pp
+        JOIN route_baselines rb ON pp.route_ran = rb.route_ran
+        GROUP BY pp.nfl_id
     ),
     gt_agg AS (
         SELECT
@@ -140,9 +186,13 @@ def build_tables():
         FROM gt_kin
         GROUP BY nfl_id
     )
-    SELECT pp_agg.*, gt_agg.* EXCLUDE (nfl_id)
+    SELECT
+        pp_agg.*,
+        gt_agg.* EXCLUDE (nfl_id),
+        play_adj_agg.* EXCLUDE (nfl_id)
     FROM pp_agg
     LEFT JOIN gt_agg ON pp_agg.nfl_id = gt_agg.nfl_id
+    LEFT JOIN play_adj_agg ON pp_agg.nfl_id = play_adj_agg.nfl_id
     ORDER BY pp_agg.nfl_id
     """
 
@@ -229,13 +279,11 @@ def build_tables():
 
     total_frames = int(bio_df["gt_total_frames"].fillna(0).sum())
     total_plays = int(bio_df["gt_total_plays"].fillna(0).sum())
-    print(f"Computed biomechanics for {len(bio_df)} players ({bio_df['gt_total_frames'].notna().sum()} with live frames; "
-          f"{total_frames:,} frames across {total_plays:,} plays) and {len(route_df)} route families in {time.time() - t0:.1f}s.")
+    print(f"Computed hardened biomechanics for {len(bio_df)} WR/TE players ({bio_df['gt_total_frames'].notna().sum()} with live frames; "
+          f"{total_frames:,} frames across {total_plays:,} plays) and {len(route_df)} routes in {time.time() - t0:.1f}s.")
 
-    # Write into BOTH nfl_data.duckdb and nfl_data_lite.duckdb
     for db_path in [FULL_DB, LITE_DB]:
         if not os.path.exists(db_path):
-            print(f"Skipping missing DB: {db_path}")
             continue
         con_rw = duckdb.connect(db_path, read_only=False)
         con_rw.register("_bio_df", bio_df)
