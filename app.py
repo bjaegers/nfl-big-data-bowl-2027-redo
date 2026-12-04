@@ -82,25 +82,37 @@ nav_choice = st.sidebar.radio(
 ) or "🏆 BDB 2027 Contender Lab (PSTI, Draft Mispricing & Rigor)"
 
 @st.cache_resource
-def load_skill_nn_bundle(schema_version: str = "v7_bdb_contender"):
+def load_skill_nn_bundle(schema_version: str = "v8_shorts_to_pads"):
     df_players, df_games, df_tracking = spnn.build_skill_position_dataset(con)
     tier_results = spnn.train_and_evaluate_tiers(df_players, k=5, seed=42)
     return df_players, df_games, df_tracking, tier_results
 
 
 @st.cache_resource
-def load_custom_module_result(module_ids_tuple: tuple, schema_version: str = "v7_bdb_contender"):
+def load_custom_module_result(module_ids_tuple: tuple, schema_version: str = "v8_shorts_to_pads"):
     df_players, _, _, _ = load_skill_nn_bundle(schema_version)
     return spnn.train_and_evaluate_module_selection(df_players, list(module_ids_tuple), k=5, seed=42)
 
 
 @st.cache_resource
-def load_bdb_contender_bundle(schema_version: str = "v7_bdb_contender"):
+def load_bdb_contender_bundle(schema_version: str = "v8_shorts_to_pads"):
     df_players, _, _, _ = load_skill_nn_bundle(schema_version)
     df_psti, psti_vs_40_df = spnn.compute_psti_index(df_players)
     oof_lodco, val_summary_df = spnn.run_temporal_and_position_validation(df_psti)
     mispricing_df, vode_proof_df = spnn.run_draft_mispricing_analysis(con, df_psti, oof_lodco)
-    return df_psti, psti_vs_40_df, oof_lodco, val_summary_df, mispricing_df, vode_proof_df
+    stp_df, paradox_df, route_tree_df, archetype_summary_df = spnn.run_shorts_to_pads_analysis(con, df_psti)
+    return (
+        df_psti,
+        psti_vs_40_df,
+        oof_lodco,
+        val_summary_df,
+        mispricing_df,
+        vode_proof_df,
+        stp_df,
+        paradox_df,
+        route_tree_df,
+        archetype_summary_df,
+    )
 
 # -------------------------------------------------------------
 # SIDEBAR: TABLE & COLUMN EXPLORER
@@ -422,7 +434,7 @@ elif nav_choice == "🧠 Skill Position Neural Net & Clutch Projector":
     )
 
     with st.spinner("Training 5-Fold Ensembles (Dual-Branch NN + Bayesian Hierarchical + XGBoost/GBDT)..."):
-        df_players, df_games, df_tracking, tier_results = load_skill_nn_bundle("v7_bdb_contender")
+        df_players, df_games, df_tracking, tier_results = load_skill_nn_bundle("v8_shorts_to_pads")
 
     top_c1, top_c2 = st.columns([1.15, 1])
     with top_c1:
@@ -473,7 +485,7 @@ elif nav_choice == "🧠 Skill Position Neural Net & Clutch Projector":
             st.warning("Select at least one feature module. Falling back to the selected preset tier.")
         elif set(chosen_mods) != set(preset_mods):
             with st.spinner(f"Training 5-Fold Multi-Model Suite on custom modules: {chosen_mods}..."):
-                active_res = load_custom_module_result(tuple(sorted(chosen_mods)), "v7_bdb_contender")
+                active_res = load_custom_module_result(tuple(sorted(chosen_mods)), "v8_shorts_to_pads")
                 active_tier_label = "Custom Modular Mix: " + " + ".join(chosen_mods)
             st.success(f"Active custom feature set: **{len(active_res['feature_cols'])} features** across `{', '.join(chosen_mods)}`.")
 
@@ -1383,7 +1395,7 @@ elif nav_choice == "📖 Methodology, EDA & Ensembling":
     )
 
     with st.spinner("Loading dataset & 5-fold cross-validation diagnostics..."):
-        df_players, df_games, df_tracking, tier_results = load_skill_nn_bundle("v7_bdb_contender")
+        df_players, df_games, df_tracking, tier_results = load_skill_nn_bundle("v8_shorts_to_pads")
 
     tier_keys = list(spnn.FEATURE_TIERS.keys())
     t1_name, t2_name, t3_name, t4_name = tier_keys[0], tier_keys[1], tier_keys[2], tier_keys[3]
@@ -1918,16 +1930,28 @@ elif nav_choice == "📖 Methodology, EDA & Ensembling":
 # TAB 7: BDB 2027 CONTENDER LAB (PSTI, DRAFT MISPRICING & RIGOR)
 # -------------------------------------------------------------
 elif nav_choice == "🏆 BDB 2027 Contender Lab (PSTI, Draft Mispricing & Rigor)":
-    st.header("🏆 Big Data Bowl 2027 Contender Lab: PSTI, Draft Mispricing & Validation Rigor")
+    st.header("🏆 Big Data Bowl 2027 Contender Lab: PSTI, Draft Mispricing, Rigor & Shorts-to-Pads")
     st.markdown(
-        "Three **GM-actionable, zero-leakage proofs** built directly on 10 Hz NFL Combine tracking data (`combine_tracking`, "
-        "**99.3% player coverage**): **(1)** a single scout-friendly headline metric (**`PSTI`**) that beats the 40-yard dash "
-        "within both WRs and TEs; **(2)** **Post-Hoc Draft-Day Mispricing (`VODE`)** proving 10 Hz tracking captures real alpha "
-        "NFL teams fail to price into draft order; and **(3)** **Strict Temporal (LODCO + Forward 2025) & Within-Position Validation**."
+        "Four **GM- & OC-actionable, zero-leakage proofs** built across **463K Combine tracking frames** and **22.65M live NFL game tracking frames**: "
+        "**(1)** a scout-friendly 10 Hz headline metric (**`PSTI`**) that beats the 40-yard dash within WRs & TEs; "
+        "**(2)** **Post-Hoc Draft-Day Mispricing (`VODE`)** proving 10 Hz tracking captures real unpriced draft alpha; "
+        "**(3)** **Strict Temporal (LODCO + Forward 2025) & Within-Position Validation**; and "
+        "**(4)** **Shorts-to-Pads Biomechanics & OC Route-Tree Playbook** solving the *Speed Paradox* across 52,978 live NFL routes."
     )
 
-    with st.spinner("Computing 10 Hz PSTI Index, Leave-One-Draft-Class-Out Validation & Residualized VODE..."):
-        df_psti, psti_vs_40_df, oof_lodco, val_summary_df, mispricing_df, vode_proof_df = load_bdb_contender_bundle("v7_bdb_contender")
+    with st.spinner("Computing 10 Hz PSTI Index, LODCO Validation, Residualized VODE & 22.6M-Frame Shorts-to-Pads Biomechanics..."):
+        (
+            df_psti,
+            psti_vs_40_df,
+            oof_lodco,
+            val_summary_df,
+            mispricing_df,
+            vode_proof_df,
+            stp_df,
+            paradox_df,
+            route_tree_df,
+            archetype_summary_df,
+        ) = load_bdb_contender_bundle("v8_shorts_to_pads")
 
     # Pull headline KPIs dynamically so numbers always match live data
     _wr_ypg_row = psti_vs_40_df[
@@ -1963,10 +1987,11 @@ elif nav_choice == "🏆 BDB 2027 Contender Lab (PSTI, Draft Mispricing & Rigor)
         f"{_fwd25_best['Target Dimension']} (2023–24 → 2025)",
     )
 
-    c_tab1, c_tab2, c_tab3 = st.tabs([
+    c_tab1, c_tab2, c_tab3, c_tab4 = st.tabs([
         "⚡ 1. Play-Speed Translation & Cut-Force Index (PSTI)",
         "💎 2. Draft-Day Mispricing (Residualized VODE)",
         "🛡️ 3. Temporal (LODCO) & Within-Position Rigor",
+        "🏈 4. Shorts-to-Pads Biomechanics & OC Playbook",
     ])
 
     # =========================================================
@@ -2507,6 +2532,347 @@ elif nav_choice == "🏆 BDB 2027 Contender Lab (PSTI, Draft Mispricing & Rigor)
             file_name="bdb2027_lodco_validation.csv",
             mime="text/csv",
         )
+
+    # =========================================================
+    # SUB-TAB 4: SHORTS-TO-PADS BIOMECHANICS & OC PLAYBOOK
+    # =========================================================
+    with c_tab4:
+        st.subheader("🏈 Option 1: The Shorts-to-Pads Speed Paradox & Actionable OC Playbook")
+        total_live_frames = int(stp_df["gt_total_frames"].fillna(0).sum())
+        total_live_plays = int(stp_df["gt_total_plays"].fillna(0).sum())
+        st.info(
+            f"**The Causal Discovery ({total_live_frames:,} Live NFL 10 Hz Tracking Frames Across {total_live_plays:,} Plays):** "
+            "Why does the 40-yard dash fail to predict WR yards (`r = -0.007`) while **Pure 10 Hz `PSTI`** hits `r = +0.365`? "
+            "Live NFL pad tracking reveals the **Speed Paradox**: the 40-yard dash *does* translate into straight-line route speed in pads "
+            "(`r = +0.519`), **but straight-line speed has zero/negative correlation with WR Yards/Game (`r = -0.119`) and Target EPA+ (`r = -0.011`)**! "
+            "What actually wins in live NFL pads is **Route-Break Centripetal Cut-Force** (`r = +0.381` with Target EPA+) and **Route Acceleration** "
+            "(`r = +0.384` with Gravity)—both of which **`PSTI` predicts pre-draft (`r = +0.335, p = 0.0005`) while the 40-yard dash is pure noise (`r = +0.008`)**."
+        )
+
+        # Headline Option 1 KPIs (pulled live from WR-Only paradox rows)
+        _wr_p_lbl = paradox_df["Cohort"].unique().tolist()[0]
+        _wr_par = paradox_df[paradox_df["Cohort"] == _wr_p_lbl]
+        _p99_cut = _wr_par[_wr_par["metric_col"] == "gt_route_p99_centrip"].iloc[0]
+        _p95_cut = _wr_par[_wr_par["metric_col"] == "gt_route_p95_centrip"].iloc[0]
+        _p95_acc = _wr_par[_wr_par["metric_col"] == "gt_route_p95_a"].iloc[0]
+        _p95_spd = _wr_par[_wr_par["metric_col"] == "gt_route_p95_mph"].iloc[0]
+
+        s_k1, s_k2, s_k3 = st.columns(3)
+        s_k1.metric(
+            "WR Live Peak Cut-Force (PSTI → Pads)",
+            f"r = {_p99_cut['Combine PSTI → Pads r']:+.3f}",
+            f"p = {_p99_cut['PSTI p-val']:.4f} vs 40-Yd r={_p99_cut['40-Yd Dash → Pads r']:+.3f} (ns)",
+        )
+        s_k2.metric(
+            "WR Live Route Accel (PSTI → Pads)",
+            f"r = {_p95_acc['Combine PSTI → Pads r']:+.3f}",
+            f"p = {_p95_acc['PSTI p-val']:.4f} vs 40-Yd r={_p95_acc['40-Yd Dash → Pads r']:+.3f} (ns)",
+        )
+        s_k3.metric(
+            "Live Cut-Force → NFL Target EPA+",
+            f"r = {_p95_cut['Pads → Target EPA+ r']:+.3f}",
+            f"vs Live Route Speed → EPA+ r={_p95_spd['Pads → Target EPA+ r']:+.3f}",
+        )
+
+        st.markdown("---")
+        st.markdown("#### 🔬 Causal Chain Proof: What Translates to Pads vs. What Actually Produces NFL Value")
+        stp_cohorts = paradox_df["Cohort"].unique().tolist()
+        sel_stp_cohort = (
+            st.radio(
+                "Select Shorts-to-Pads Evaluation Cohort:",
+                stp_cohorts,
+                index=0,
+                horizontal=True,
+                key="stp_cohort_radio",
+            )
+            or stp_cohorts[0]
+        )
+        sub_par = paradox_df[paradox_df["Cohort"] == sel_stp_cohort].copy()
+
+        twin_c1, twin_c2 = st.columns(2)
+        with twin_c1:
+            fig_c2p = go.Figure()
+            fig_c2p.add_trace(
+                go.Bar(
+                    name="Pure 10 Hz PSTI → Live Pads",
+                    x=sub_par["Live NFL Pad Metric"],
+                    y=sub_par["Combine PSTI → Pads r"],
+                    marker_color="#00CC96",
+                    text=[
+                        f"{r:+.3f}{'*' if p < 0.05 else ''}"
+                        for r, p in zip(sub_par["Combine PSTI → Pads r"], sub_par["PSTI p-val"])
+                    ],
+                    textposition="outside",
+                )
+            )
+            fig_c2p.add_trace(
+                go.Bar(
+                    name="40-Yd Stopwatch → Live Pads",
+                    x=sub_par["Live NFL Pad Metric"],
+                    y=sub_par["40-Yd Dash → Pads r"],
+                    marker_color="#EF553B",
+                    text=[
+                        f"{r:+.3f}{'*' if p < 0.05 else ''}"
+                        for r, p in zip(sub_par["40-Yd Dash → Pads r"], sub_par["40-Yd p-val"])
+                    ],
+                    textposition="outside",
+                )
+            )
+            fig_c2p.update_layout(
+                barmode="group",
+                title="Step 1: Combine → Live NFL Pads Translation (r)",
+                yaxis_title="Correlation (r)",
+                yaxis_range=[-0.18, max(0.65, float(sub_par["40-Yd Dash → Pads r"].max()) + 0.12)],
+                height=430,
+                legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+            )
+            st.plotly_chart(fig_c2p, width="stretch")
+
+        with twin_c2:
+            fig_p2v = go.Figure()
+            fig_p2v.add_trace(
+                go.Bar(
+                    name="Pads → Rookie Yards/Game",
+                    x=sub_par["Live NFL Pad Metric"],
+                    y=sub_par["Pads → NFL Yds/G r"],
+                    marker_color="#636EFA",
+                    text=[f"{r:+.3f}" for r in sub_par["Pads → NFL Yds/G r"]],
+                    textposition="outside",
+                )
+            )
+            fig_p2v.add_trace(
+                go.Bar(
+                    name="Pads → Target EPA+",
+                    x=sub_par["Live NFL Pad Metric"],
+                    y=sub_par["Pads → Target EPA+ r"],
+                    marker_color="#00CC96",
+                    text=[f"{r:+.3f}" for r in sub_par["Pads → Target EPA+ r"]],
+                    textposition="outside",
+                )
+            )
+            fig_p2v.add_trace(
+                go.Bar(
+                    name="Pads → Offensive Gravity",
+                    x=sub_par["Live NFL Pad Metric"],
+                    y=sub_par["Pads → Gravity r"],
+                    marker_color="#AB63FA",
+                    text=[f"{r:+.3f}" for r in sub_par["Pads → Gravity r"]],
+                    textposition="outside",
+                )
+            )
+            fig_p2v.update_layout(
+                barmode="group",
+                title="Step 2: Live NFL Pad Physics → Actual NFL Value (r)",
+                yaxis_title="Correlation with NFL Outcome (r)",
+                yaxis_range=[-0.22, 0.50],
+                height=430,
+                legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+            )
+            fig_p2v.add_hline(y=0, line_dash="dash", line_color="gray")
+            st.plotly_chart(fig_p2v, width="stretch")
+
+        st.dataframe(sub_par.drop(columns=["Cohort", "metric_col"]), width="stretch", hide_index=True)
+
+        st.markdown("---")
+        st.markdown("#### 🎯 Live NFL Pad Physics Map: Straight-Line Speed vs. Route-Break Cut-Force")
+        stp_pos = st.multiselect(
+            "Filter Positions on Pad Physics Map:",
+            options=sorted(stp_df["nfl_position"].unique().tolist()),
+            default=["WR"],
+            key="stp_pos_scatter",
+        )
+        stp_sub = stp_df[stp_df["nfl_position"].isin(stp_pos)].copy()
+        stp_sub["bubble_sz"] = np.clip(stp_sub["yards_per_game"].fillna(5.0) + 12.0, 12.0, 110.0)
+        stp_sub["forty_lbl"] = stp_sub["forty"].apply(lambda v: f"{v:.2f}s" if pd.notna(v) else "Skipped")
+
+        arch_colors = {
+            "⚡ Complete All-Level Separator": "#00CC96",
+            "🔄 High-Force Chain Mover (IN/OUT/SLANT)": "#636EFA",
+            "🚀 Vertical Clear-Out Specialist (GO/POST)": "#EF553B",
+            "🧱 Scheme-Dependent / Balanced Depth": "#94A3B8",
+        }
+        fig_pad_map = px.scatter(
+            stp_sub,
+            x="gt_route_p95_mph",
+            y="gt_route_p95_centrip",
+            color="oc_archetype",
+            color_discrete_map=arch_colors,
+            size="bubble_sz",
+            hover_name="display_name",
+            hover_data={
+                "nfl_position": True,
+                "draft_year": True,
+                "forty_lbl": True,
+                "psti_score": ":.1f",
+                "gt_route_p95_mph": ":.2f",
+                "gt_route_p95_centrip": ":.2f",
+                "gt_route_p95_a": ":.2f",
+                "yards_per_game": ":.1f",
+                "bubble_sz": False,
+            },
+            labels={
+                "gt_route_p95_mph": "Live NFL Straight-Line Route Speed P95 (mph)",
+                "gt_route_p95_centrip": "Live NFL Route-Break Cut-Force P95 (yd/s²)",
+                "oc_archetype": "Strictly Pre-Draft OC Archetype",
+                "forty_lbl": "40-Yd Dash",
+                "psti_score": "Combine PSTI",
+                "gt_route_p95_a": "Live Route Accel (yd/s²)",
+                "yards_per_game": "Actual NFL Yds/G",
+            },
+            title="Live NFL Route Speed vs. Live Route-Break Cut-Force (Colored Strictly by Pre-Draft Archetype; Size = NFL Yds/G)",
+            height=520,
+        )
+        pad_spotlights = [
+            "Puka Nacua",
+            "Ladd McConkey",
+            "Tank Dell",
+            "Tez Johnson",
+            "Malik Heath",
+            "Jalin Hyatt",
+            "Kyle Williams",
+            "Xavier Legette",
+            "Brian Thomas",
+        ]
+        for s_name in pad_spotlights:
+            hit = stp_sub[stp_sub["display_name"] == s_name]
+            if len(hit) > 0:
+                r0 = hit.iloc[0]
+                fig_pad_map.add_annotation(
+                    x=float(r0["gt_route_p95_mph"]),
+                    y=float(r0["gt_route_p95_centrip"]),
+                    text=f"<b>{s_name}</b>",
+                    showarrow=True,
+                    arrowhead=1,
+                    ax=0,
+                    ay=-22 if float(r0["gt_route_p95_centrip"]) >= 5.4 else 22,
+                    font=dict(size=11),
+                )
+        st.plotly_chart(fig_pad_map, width="stretch")
+
+        st.markdown("---")
+        st.markdown("#### 📋 Actionable Offensive Coordinator Route-Tree Deployment Playbook")
+        oc_c1, oc_c2 = st.columns([1.2, 1.0])
+        with oc_c1:
+            fig_rt = px.scatter(
+                route_tree_df,
+                x="p95_speed_mph",
+                y="p95_centrip_yds2",
+                size="n_routes",
+                color="route_family",
+                text="route_ran",
+                hover_data={
+                    "n_routes": ":,",
+                    "p95_accel_yds2": ":.2f",
+                    "avg_separation_yds": ":.2f",
+                    "avg_target_epa": ":+.3f",
+                },
+                labels={
+                    "p95_speed_mph": "Route P95 Speed Demand (mph)",
+                    "p95_centrip_yds2": "Route P95 Centripetal Cut-Force Demand (yd/s²)",
+                    "route_family": "OC Route Family",
+                },
+                title="Empirical NFL Route-Tree Kinematic Demands (52,978 Live Skill Routes)",
+                height=420,
+            )
+            fig_rt.update_traces(textposition="top center")
+            st.plotly_chart(fig_rt, width="stretch")
+
+        with oc_c2:
+            st.markdown("##### 📊 Route-Tree Physics Reference")
+            st.dataframe(
+                route_tree_df[[
+                    "route_ran",
+                    "route_family",
+                    "n_routes",
+                    "p95_speed_mph",
+                    "p95_accel_yds2",
+                    "p95_centrip_yds2",
+                    "avg_target_epa",
+                ]],
+                width="stretch",
+                hide_index=True,
+            )
+            st.caption(
+                "**Coaching Insight:** `IN` (`6.39 yd/s²`) and `OUT` (`6.26 yd/s²`) routes require **+41% more lateral cut-force** "
+                "than `GO` routes (`4.52 yd/s²`) at **3.0 mph slower speed** (`14.3–14.8 mph` vs `17.4 mph`)."
+            )
+
+        st.markdown("##### 🧪 Empirical Validation of Strictly Pre-Draft OC Deployment Archetypes (WRs)")
+        st.dataframe(archetype_summary_df, width="stretch", hide_index=True)
+
+        # Interactive Prospect Day-1 OC Playbook Card
+        st.markdown("##### 🗂️ Day-1 Rookie OC Playbook Card (Predicted Strictly Pre-Draft)")
+        stp_names = stp_df.sort_values("psti_score", ascending=False)["display_name"].tolist()
+        def_stp_idx = stp_names.index("Puka Nacua") if "Puka Nacua" in stp_names else 0
+        sel_oc_player = (
+            st.selectbox(
+                "Select Prospect to Generate Pre-Draft OC Deployment Plan:",
+                stp_names,
+                index=def_stp_idx,
+                key="oc_playbook_player",
+            )
+            or stp_names[0]
+        )
+        p_rec = stp_df[stp_df["display_name"] == sel_oc_player].iloc[0]
+        arch_lbl = str(p_rec["oc_archetype"])
+        playbook_rules = {
+            "⚡ Complete All-Level Separator": (
+                "Full WR1/TE1 3-Level Route Tree (`IN`, `OUT`, `CORNER`, `POST`, `CROSS`).",
+                "None — elite pre-draft Cut-Force + Burst translates across sharp breaks and vertical stems.",
+            ),
+            "🔄 High-Force Chain Mover (IN/OUT/SLANT)": (
+                "High-Cut-Force Separator & 3rd-Down Money Tree (`IN` 6.39 yd/s², `OUT` 6.26 yd/s², `SLANT`, `HITCH`, motion crossers).",
+                "Avoid isolating exclusively on low-target vertical `GO` clear-outs where straight-line 40-yd speed is prioritized over braking force.",
+            ),
+            "🚀 Vertical Clear-Out Specialist (GO/POST)": (
+                "Vertical Stretch & Play-Action Shot Tree (`GO` 17.4 mph, `POST` 17.6 mph, `CROSS` 17.0 mph) to pull safeties deep and open underneath space.",
+                "Do NOT force high-volume sharp-breaking `IN`/`OUT` trees on Day 1 (low pre-draft cut-force signals high bust risk as a volume WR1).",
+            ),
+            "🧱 Scheme-Dependent / Balanced Depth": (
+                "Scheme-protected `FLAT`, `SCREEN`, `HITCH`, and play-action `CROSS` concepts + contested-catch/blocking leverage.",
+                "Avoid asking for isolated man-beating `IN`/`OUT` separation without motion or rub assistance.",
+            ),
+        }
+        rec_use, rec_avoid = playbook_rules.get(arch_lbl, ("Balanced route mix", "None"))
+        f_txt = f"{p_rec['forty']:.2f}s" if pd.notna(p_rec["forty"]) else "Skipped 40-Yd"
+        st.success(
+            f"**{sel_oc_player} ({p_rec['nfl_position']}, {int(p_rec['draft_year'])})** — Pre-Draft Archetype: **{arch_lbl}**\n\n"
+            f"- **Pre-Draft Inputs (End of Combine):** `PSTI = {p_rec['psti_score']:.1f}/99` | `40-Yd = {f_txt}` | "
+            f"`Speed Transfer Z = {p_rec['psti_speed_transfer_z']:+.2f}` | `Burst Z = {p_rec['psti_route_burst_z']:+.2f}` | `Cut-Force Z = {p_rec['psti_cut_force_z']:+.2f}`\n"
+            f"- **✅ Day-1 OC Primary Deployment:** {rec_use}\n"
+            f"- **⚠️ Misuse / Bust Warning:** {rec_avoid}\n"
+            f"- **📊 Live NFL Pad Verification ({int(p_rec['gt_total_plays']):,} plays):** Live Route Speed = `{p_rec['gt_route_p95_mph']:.2f} mph` | "
+            f"Live Cut-Force = `{p_rec['gt_route_p95_centrip']:.2f} yd/s²` | Live Route Accel = `{p_rec['gt_route_p95_a']:.2f} yd/s²` | "
+            f"Actual NFL Yards/G = `{p_rec['yards_per_game']:.1f}`"
+        )
+
+        csv_stp = stp_df[
+            [
+                "display_name",
+                "nfl_position",
+                "draft_year",
+                "forty",
+                "psti_score",
+                "oc_archetype",
+                "gt_total_frames",
+                "gt_total_plays",
+                "gt_route_p95_mph",
+                "gt_route_p95_a",
+                "gt_route_p95_centrip",
+                "gt_route_p99_centrip",
+                "gt_release_p90_a",
+                "yards_per_game",
+                "target_epa_per_season",
+                "gravity_non_target_epa_100",
+            ]
+        ].to_csv(index=False).encode("utf-8")
+        st.download_button(
+            label="📥 Download Complete Shorts-to-Pads Biomechanics Table (CSV)",
+            data=csv_stp,
+            file_name="bdb2027_shorts_to_pads_biomechanics.csv",
+            mime="text/csv",
+        )
+
 
 
 

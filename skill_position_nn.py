@@ -1701,6 +1701,108 @@ def run_draft_mispricing_analysis(con, df_with_psti: pd.DataFrame, oof_lodco: np
     return m_df, pd.DataFrame(proof_rows)
 
 
+def run_shorts_to_pads_analysis(con, df_with_psti: pd.DataFrame):
+    """
+    Option 1: Direct Shorts-to-Pads Biomechanical Translation & Actionable OC Playbook.
+    Reads pre-aggregated 10 Hz live NFL `game_tracking_biomechanics` (from 22.65M frames)
+    and `route_tree_biomechanics` (52,978 skill routes), joins onto `df_with_psti`, and:
+      1. Proves the "Shorts-to-Pads Speed Paradox" (40-yd -> straight-line speed which has
+         zero/negative WR yardage value; PSTI -> live route-break cut-force & acceleration
+         which directly drive NFL Yards/Game, Target EPA+, and Offensive Gravity).
+      2. Classifies every player strictly pre-draft into an actionable Offensive Coordinator
+         Day-1 Route-Deployment Archetype and audits their empirical pad-level performance.
+    """
+    bio_df = con.execute("SELECT * FROM game_tracking_biomechanics").df()
+    route_tree_df = con.execute("SELECT * FROM route_tree_biomechanics ORDER BY p95_centrip_yds2 DESC").df()
+
+    stp = df_with_psti.merge(bio_df, on="nfl_id", how="inner")
+    stp["pads_to_40_speed_retention"] = stp["gt_route_p95_s"] / np.maximum(0.5, stp["tr40_max_s"])
+
+    # Strictly Pre-Draft OC Deployment Archetypes (ZERO post-draft or in-game inputs!)
+    def _oc_archetype(r):
+        psti = float(r["psti_score"])
+        forty = float(r["forty"]) if pd.notna(r["forty"]) else np.nan
+        burst = float(r["psti_route_burst_z"])
+        if psti >= 60.0 and ((np.isfinite(forty) and forty <= 4.48) or burst >= 0.45):
+            return "⚡ Complete All-Level Separator"
+        if psti >= 60.0:
+            return "🔄 High-Force Chain Mover (IN/OUT/SLANT)"
+        if psti < 45.0 and np.isfinite(forty) and forty <= 4.46:
+            return "🚀 Vertical Clear-Out Specialist (GO/POST)"
+        return "🧱 Scheme-Dependent / Balanced Depth"
+
+    stp["oc_archetype"] = stp.apply(_oc_archetype, axis=1)
+
+    # Speed Paradox Causal Proof Table across WR-Only, TE-Only, and All Skill Players
+    pad_metric_specs = [
+        ("Live Route Peak Cut-Force P99 (yd/s²)", "gt_route_p99_centrip"),
+        ("Live Route Cut-Force P95 (yd/s²)", "gt_route_p95_centrip"),
+        ("Live Targeted-Route Cut-Force (yd/s²)", "gt_target_p95_centrip"),
+        ("Live Route Acceleration P95 (yd/s²)", "gt_route_p95_a"),
+        ("Live Release Burst (0.1–1.5s, yd/s²)", "gt_release_p90_a"),
+        ("Live Route Speed P95 (mph)", "gt_route_p95_mph"),
+        ("Live Peak Game Speed P99 (mph)", "gt_p99_mph"),
+    ]
+    cohorts = [
+        (f"Wide Receivers Only (N={(stp['nfl_position'] == 'WR').sum()})", stp[stp["nfl_position"] == "WR"]),
+        (f"Tight Ends Only (N={(stp['nfl_position'] == 'TE').sum()})", stp[stp["nfl_position"] == "TE"]),
+        (f"All Skill Players (N={len(stp)})", stp),
+    ]
+    paradox_rows = []
+    for cohort_lbl, sub in cohorts:
+        for lbl, col in pad_metric_specs:
+            r_psti, p_psti = pearson_r_pval(sub["psti_score"], sub[col])
+            r_40, p_40 = pearson_r_pval(-sub["forty"], sub[col])
+            r_ypg, _ = pearson_r_pval(sub[col], sub["yards_per_game"])
+            r_epa, _ = pearson_r_pval(sub[col], sub["target_epa_per_season"])
+            r_grav, _ = pearson_r_pval(sub[col], sub["gravity_non_target_epa_100"])
+            paradox_rows.append(
+                {
+                    "Cohort": cohort_lbl,
+                    "Live NFL Pad Metric": lbl,
+                    "metric_col": col,
+                    "Combine PSTI → Pads r": round(float(r_psti), 3),
+                    "PSTI p-val": round(float(p_psti), 4),
+                    "40-Yd Dash → Pads r": round(float(r_40), 3),
+                    "40-Yd p-val": round(float(p_40), 4),
+                    "Pads → NFL Yds/G r": round(float(r_ypg), 3),
+                    "Pads → Target EPA+ r": round(float(r_epa), 3),
+                    "Pads → Gravity r": round(float(r_grav), 3),
+                }
+            )
+    paradox_df = pd.DataFrame(paradox_rows)
+
+    # Empirical Audit of Strictly Pre-Draft OC Archetypes (WRs only for clean apples-to-apples comparison)
+    wr_stp = stp[stp["nfl_position"] == "WR"]
+    arch_rows = []
+    for arch in [
+        "⚡ Complete All-Level Separator",
+        "🔄 High-Force Chain Mover (IN/OUT/SLANT)",
+        "🚀 Vertical Clear-Out Specialist (GO/POST)",
+        "🧱 Scheme-Dependent / Balanced Depth",
+    ]:
+        g = wr_stp[wr_stp["oc_archetype"] == arch]
+        if len(g) == 0:
+            continue
+        arch_rows.append(
+            {
+                "Pre-Draft OC Deployment Archetype (WRs)": arch,
+                "Players": int(len(g)),
+                "Avg 40-Yd (s)": round(float(g["forty"].mean()), 2) if g["forty"].notna().any() else np.nan,
+                "Avg PSTI": round(float(g["psti_score"].mean()), 1),
+                "Live Route Speed (mph)": round(float(g["gt_route_p95_mph"].mean()), 2),
+                "Live Cut-Force (yd/s²)": round(float(g["gt_route_p95_centrip"].mean()), 2),
+                "Live Route Accel (yd/s²)": round(float(g["gt_route_p95_a"].mean()), 2),
+                "Actual NFL Yds/G": round(float(g["yards_per_game"].mean()), 1),
+                "Actual Target EPA+": round(float(g["target_epa_per_season"].mean()), 1),
+                "Actual Gravity EPA/100": round(float(g["gravity_non_target_epa_100"].mean()), 2),
+            }
+        )
+    archetype_summary_df = pd.DataFrame(arch_rows)
+
+    return stp, paradox_df, route_tree_df, archetype_summary_df
+
+
 if __name__ == "__main__":
     print("Building Skill Position Combine, Movement & Team-Impact dataset from DuckDB...")
     df, player_games_df, _ = build_skill_position_dataset()
