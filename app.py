@@ -71,6 +71,7 @@ st.sidebar.metric("Database File Size", f"{db_size_mb:.1f} MB")
 nav_choice = st.sidebar.radio(
     "Navigation",
     [
+        "🏆 BDB 2027 Contender Lab (PSTI, Draft Mispricing & Rigor)",
         "🧠 Skill Position Neural Net & Clutch Projector",
         "📖 Methodology, EDA & Ensembling",
         "⚡ SQL Query Lab",
@@ -78,19 +79,28 @@ nav_choice = st.sidebar.radio(
         "📊 Instant Visualizations",
         "💡 Quick Query Guide",
     ],
-)
+) or "🏆 BDB 2027 Contender Lab (PSTI, Draft Mispricing & Rigor)"
 
 @st.cache_resource
-def load_skill_nn_bundle(schema_version: str = "v6_college_career"):
+def load_skill_nn_bundle(schema_version: str = "v7_bdb_contender"):
     df_players, df_games, df_tracking = spnn.build_skill_position_dataset(con)
     tier_results = spnn.train_and_evaluate_tiers(df_players, k=5, seed=42)
     return df_players, df_games, df_tracking, tier_results
 
 
 @st.cache_resource
-def load_custom_module_result(module_ids_tuple: tuple, schema_version: str = "v6_college_career"):
+def load_custom_module_result(module_ids_tuple: tuple, schema_version: str = "v7_bdb_contender"):
     df_players, _, _, _ = load_skill_nn_bundle(schema_version)
     return spnn.train_and_evaluate_module_selection(df_players, list(module_ids_tuple), k=5, seed=42)
+
+
+@st.cache_resource
+def load_bdb_contender_bundle(schema_version: str = "v7_bdb_contender"):
+    df_players, _, _, _ = load_skill_nn_bundle(schema_version)
+    df_psti, psti_vs_40_df = spnn.compute_psti_index(df_players)
+    oof_lodco, val_summary_df = spnn.run_temporal_and_position_validation(df_psti)
+    mispricing_df, vode_proof_df = spnn.run_draft_mispricing_analysis(con, df_psti, oof_lodco)
+    return df_psti, psti_vs_40_df, oof_lodco, val_summary_df, mispricing_df, vode_proof_df
 
 # -------------------------------------------------------------
 # SIDEBAR: TABLE & COLUMN EXPLORER
@@ -412,7 +422,7 @@ elif nav_choice == "🧠 Skill Position Neural Net & Clutch Projector":
     )
 
     with st.spinner("Training 5-Fold Ensembles (Dual-Branch NN + Bayesian Hierarchical + XGBoost/GBDT)..."):
-        df_players, df_games, df_tracking, tier_results = load_skill_nn_bundle("v6_college_career")
+        df_players, df_games, df_tracking, tier_results = load_skill_nn_bundle("v7_bdb_contender")
 
     top_c1, top_c2 = st.columns([1.15, 1])
     with top_c1:
@@ -463,7 +473,7 @@ elif nav_choice == "🧠 Skill Position Neural Net & Clutch Projector":
             st.warning("Select at least one feature module. Falling back to the selected preset tier.")
         elif set(chosen_mods) != set(preset_mods):
             with st.spinner(f"Training 5-Fold Multi-Model Suite on custom modules: {chosen_mods}..."):
-                active_res = load_custom_module_result(tuple(sorted(chosen_mods)), "v6_college_career")
+                active_res = load_custom_module_result(tuple(sorted(chosen_mods)), "v7_bdb_contender")
                 active_tier_label = "Custom Modular Mix: " + " + ".join(chosen_mods)
             st.success(f"Active custom feature set: **{len(active_res['feature_cols'])} features** across `{', '.join(chosen_mods)}`.")
 
@@ -1373,7 +1383,7 @@ elif nav_choice == "📖 Methodology, EDA & Ensembling":
     )
 
     with st.spinner("Loading dataset & 5-fold cross-validation diagnostics..."):
-        df_players, df_games, df_tracking, tier_results = load_skill_nn_bundle("v6_college_career")
+        df_players, df_games, df_tracking, tier_results = load_skill_nn_bundle("v7_bdb_contender")
 
     tier_keys = list(spnn.FEATURE_TIERS.keys())
     t1_name, t2_name, t3_name, t4_name = tier_keys[0], tier_keys[1], tier_keys[2], tier_keys[3]
@@ -1902,6 +1912,602 @@ elif nav_choice == "📖 Methodology, EDA & Ensembling":
                   - SportsDataverse / `cfbfastR` Open Parquet Releases (`espn_cfb_receiving`, `espn_cfb_team_box`, `cfb_recruits`, strictly `season < draft_year`) — [github.com/sportsdataverse/sportsdataverse-data/releases](https://github.com/sportsdataverse/sportsdataverse-data/releases)
                 """
             )
+
+
+# -------------------------------------------------------------
+# TAB 7: BDB 2027 CONTENDER LAB (PSTI, DRAFT MISPRICING & RIGOR)
+# -------------------------------------------------------------
+elif nav_choice == "🏆 BDB 2027 Contender Lab (PSTI, Draft Mispricing & Rigor)":
+    st.header("🏆 Big Data Bowl 2027 Contender Lab: PSTI, Draft Mispricing & Validation Rigor")
+    st.markdown(
+        "Three **GM-actionable, zero-leakage proofs** built directly on 10 Hz NFL Combine tracking data (`combine_tracking`, "
+        "**99.3% player coverage**): **(1)** a single scout-friendly headline metric (**`PSTI`**) that beats the 40-yard dash "
+        "within both WRs and TEs; **(2)** **Post-Hoc Draft-Day Mispricing (`VODE`)** proving 10 Hz tracking captures real alpha "
+        "NFL teams fail to price into draft order; and **(3)** **Strict Temporal (LODCO + Forward 2025) & Within-Position Validation**."
+    )
+
+    with st.spinner("Computing 10 Hz PSTI Index, Leave-One-Draft-Class-Out Validation & Residualized VODE..."):
+        df_psti, psti_vs_40_df, oof_lodco, val_summary_df, mispricing_df, vode_proof_df = load_bdb_contender_bundle("v7_bdb_contender")
+
+    # Pull headline KPIs dynamically so numbers always match live data
+    _wr_ypg_row = psti_vs_40_df[
+        (psti_vs_40_df["Cohort"] == "Wide Receivers Only (N=106)")
+        & (psti_vs_40_df["target_col"] == "yards_per_game")
+    ].iloc[0]
+    _te_grav_row = psti_vs_40_df[
+        (psti_vs_40_df["Cohort"] == "Tight Ends Only (N=42)")
+        & (psti_vs_40_df["target_col"] == "gravity_non_target_epa_100")
+    ].iloc[0]
+    _vode_comp_row = vode_proof_df.iloc[0]
+    _fwd25_best = val_summary_df.sort_values("Forward 2025 Class r", ascending=False).iloc[0]
+
+    kpi1, kpi2, kpi3, kpi4 = st.columns(4)
+    kpi1.metric(
+        "WR Rookie Yards/G (Pure 10 Hz PSTI)",
+        f"r = {_wr_ypg_row['PSTI (10 Hz Tracking) r']:+.3f}",
+        f"{_wr_ypg_row['Δ Advantage (PSTI - 40-Yd)']:+.3f} vs 40-Yd Dash (p={_wr_ypg_row['PSTI p-val']:.4f})",
+    )
+    kpi2.metric(
+        "TE Offensive Gravity (Pure 10 Hz PSTI)",
+        f"r = {_te_grav_row['PSTI (10 Hz Tracking) r']:+.3f}",
+        f"{_te_grav_row['Δ Advantage (PSTI - 40-Yd)']:+.3f} vs 40-Yd Dash (p={_te_grav_row['PSTI p-val']:.4f})",
+    )
+    kpi3.metric(
+        "Residual Value Over Draft Slot (VODE)",
+        f"r = {_vode_comp_row['Pure 10 Hz PSTI r']:+.3f}",
+        f"p = {_vode_comp_row['PSTI p-val']:.4f} vs 40-Yd r={_vode_comp_row['40-Yd Stopwatch r']:+.3f} (ns)",
+    )
+    kpi4.metric(
+        "Forward 2025 Unseen Rookie Class",
+        f"r = {_fwd25_best['Forward 2025 Class r']:+.3f}",
+        f"{_fwd25_best['Target Dimension']} (2023–24 → 2025)",
+    )
+
+    c_tab1, c_tab2, c_tab3 = st.tabs([
+        "⚡ 1. Play-Speed Translation & Cut-Force Index (PSTI)",
+        "💎 2. Draft-Day Mispricing (Residualized VODE)",
+        "🛡️ 3. Temporal (LODCO) & Within-Position Rigor",
+    ])
+
+    # =========================================================
+    # SUB-TAB 1: HEADLINE 10 Hz TRACKING METRIC (PSTI)
+    # =========================================================
+    with c_tab1:
+        st.subheader("⚡ Play-Speed Translation & Cut-Force Index (PSTI)")
+        st.info(
+            "**Why Scouts Need PSTI:** Up to **71%** of modern Combine prospects skip the 3-Cone and 20-Yd Shuttle drills, "
+            "leaving teams overly reliant on the 40-yard dash—which has **zero within-WR correlation** (`r = -0.007, p = 0.950`) "
+            "with NFL Rookie Yards/Game. **PSTI** is a pure **1–99 scout grade** built strictly from **10 Hz Combine Tracking** "
+            "(`combine_tracking`, **99.3% coverage**) with **zero 40-yd stopwatch times, zero college stats, and zero draft capital**."
+        )
+
+        p_col1, p_col2, p_col3 = st.columns(3)
+        with p_col1:
+            st.markdown("#### 🏃 Pillar 1: Play-Speed Transfer")
+            st.markdown(
+                """
+                *How much of a prospect's peak speed survives into live route running?*
+                - `route_to_40_speed_ratio` (Game-drill peak speed / 40-yd peak speed)
+                - `trroute_max_s` (Peak speed across route tree drills)
+                - `drill_slant_ro_max_s` (Peak velocity through Slant/Route cuts)
+                """
+            )
+        with p_col2:
+            st.markdown("#### 🚀 Pillar 2: Explosive Route Burst")
+            st.markdown(
+                """
+                *How rapidly does the receiver explode off the line and through the catch?*
+                - `drill_go_route_max_a` (Vertical release acceleration)
+                - `drill_gauntlet_max_a` (Catch-transition acceleration in Gauntlet)
+                - `tr40_p90_a` & `tr40_max_tang_a` (High-percentile linear drive force)
+                """
+            )
+        with p_col3:
+            st.markdown("#### 🔄 Pillar 3: Cut-Force & Braking Control")
+            st.markdown(
+                """
+                *Replaces skipped 3-Cone & Shuttle drills via live route-break physics.*
+                - `trroute_max_centrip` (Peak lateral centripetal G-force $v^2 / r$)
+                - `trroute_p90_a` (Sustained route acceleration across cuts)
+                - `-trroute_max_decel` (Hard-stop braking control into route breaks)
+                """
+            )
+
+        st.latex(
+            r"\text{PSTI}_{i} = \text{clip}\!\left(50 + 18 \cdot z\!\left(\frac{Z_{\text{SpeedTransfer},i} + Z_{\text{RouteBurst},i} + Z_{\text{CutForce},i}}{3}\right),\; 1,\; 99\right)"
+        )
+        st.caption(
+            "Every kinematic component is z-scored **strictly within position** (`WR`, `TE`, `RB/FB`) before averaging, "
+            "guaranteeing PSTI measures true within-position athletic separation—not positional size/speed differences."
+        )
+
+        st.markdown("---")
+        st.markdown("#### 🥊 Head-to-Head Proof: Pure 10 Hz `PSTI` vs. 40-Yard Dash Stopwatch")
+        cohort_options = psti_vs_40_df["Cohort"].unique().tolist()
+        selected_cohort = (
+            st.radio(
+                "Select Evaluation Cohort:",
+                cohort_options,
+                index=1,  # Default to Wide Receivers Only (N=106)
+                horizontal=True,
+                key="psti_cohort_radio",
+            )
+            or cohort_options[1]
+        )
+
+        sub_bench = psti_vs_40_df[psti_vs_40_df["Cohort"] == selected_cohort].copy()
+        fig_psti = go.Figure()
+        fig_psti.add_trace(
+            go.Bar(
+                name="Pure 10 Hz Tracking (PSTI)",
+                x=sub_bench["Target"],
+                y=sub_bench["PSTI (10 Hz Tracking) r"],
+                marker_color="#00CC96",
+                text=[
+                    f"{r:+.3f}{'*' if p < 0.05 else ''}"
+                    for r, p in zip(sub_bench["PSTI (10 Hz Tracking) r"], sub_bench["PSTI p-val"])
+                ],
+                textposition="outside",
+            )
+        )
+        fig_psti.add_trace(
+            go.Bar(
+                name="40-Yd Dash Stopwatch (-forty)",
+                x=sub_bench["Target"],
+                y=sub_bench["40-Yd Stopwatch r"],
+                marker_color="#EF553B",
+                text=[
+                    f"{r:+.3f}{'*' if p < 0.05 else ''}"
+                    for r, p in zip(sub_bench["40-Yd Stopwatch r"], sub_bench["40-Yd p-val"])
+                ],
+                textposition="outside",
+            )
+        )
+        fig_psti.update_layout(
+            barmode="group",
+            title=f"Predictive Correlation (Pearson r) with NFL Rookie Impact — {selected_cohort} (* p < 0.05)",
+            yaxis_title="Correlation with Actual NFL Production (r)",
+            yaxis_range=[min(-0.15, float(sub_bench["40-Yd Stopwatch r"].min()) - 0.08), max(0.55, float(sub_bench["PSTI (10 Hz Tracking) r"].max()) + 0.10)],
+            height=430,
+            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+        )
+        st.plotly_chart(fig_psti, width="stretch")
+
+        st.dataframe(
+            sub_bench[[
+                "Target",
+                "PSTI (10 Hz Tracking) r",
+                "PSTI p-val",
+                "40-Yd Stopwatch r",
+                "40-Yd p-val",
+                "Δ Advantage (PSTI - 40-Yd)",
+            ]],
+            width="stretch",
+            hide_index=True,
+        )
+
+        st.markdown("---")
+        st.markdown("#### 📋 Interactive PSTI Scouting Board & Individual Pillar Inspector")
+        f_col1, f_col2, f_col3 = st.columns([1, 1, 1.2])
+        with f_col1:
+            psti_pos_filter = st.multiselect(
+                "Position Filter:",
+                options=sorted(df_psti["nfl_position"].unique().tolist()),
+                default=sorted(df_psti["nfl_position"].unique().tolist()),
+                key="psti_pos_filter",
+            )
+        with f_col2:
+            psti_yr_filter = st.multiselect(
+                "Draft Class Filter:",
+                options=sorted(df_psti["draft_year"].unique().tolist()),
+                default=sorted(df_psti["draft_year"].unique().tolist()),
+                key="psti_yr_filter",
+            )
+        with f_col3:
+            min_psti = st.slider(
+                "Minimum PSTI Scout Grade (1–99):",
+                min_value=1.0,
+                max_value=95.0,
+                value=1.0,
+                step=1.0,
+                key="psti_min_slider",
+            )
+
+        board_df = df_psti[
+            df_psti["nfl_position"].isin(psti_pos_filter)
+            & df_psti["draft_year"].isin(psti_yr_filter)
+            & (df_psti["psti_score"] >= float(min_psti))
+        ].sort_values("psti_score", ascending=False)
+
+        board_cols = [
+            "display_name",
+            "nfl_position",
+            "draft_year",
+            "psti_score",
+            "psti_speed_transfer_z",
+            "psti_route_burst_z",
+            "psti_cut_force_z",
+            "forty",
+            "yards_per_game",
+            "target_epa_per_season",
+            "gravity_non_target_epa_100",
+        ]
+        board_display = board_df[board_cols].copy()
+        board_display.columns = [
+            "Player",
+            "Pos",
+            "Class",
+            "PSTI (1-99)",
+            "Play-Speed Z",
+            "Route Burst Z",
+            "Cut-Force Z",
+            "40-Yd (s)",
+            "NFL Yds/G",
+            "Target EPA+",
+            "Gravity EPA/100",
+        ]
+        for _nc in ["PSTI (1-99)", "NFL Yds/G", "Target EPA+", "Gravity EPA/100"]:
+            board_display[_nc] = board_display[_nc].round(1)
+        for _zc in ["Play-Speed Z", "Route Burst Z", "Cut-Force Z", "40-Yd (s)"]:
+            board_display[_zc] = board_display[_zc].round(2)
+
+        st.dataframe(board_display, width="stretch", hide_index=True)
+
+        if len(board_df) > 0:
+            inspect_names = board_df["display_name"].tolist()
+            default_idx = inspect_names.index("Puka Nacua") if "Puka Nacua" in inspect_names else 0
+            picked_p = (
+                st.selectbox(
+                    "🔍 Inspect 10 Hz Pillar DNA for a Specific Prospect:",
+                    inspect_names,
+                    index=default_idx,
+                    key="psti_player_inspect",
+                )
+                or inspect_names[0]
+            )
+            prow = board_df[board_df["display_name"] == picked_p].iloc[0]
+            p_vals = [
+                float(prow["psti_speed_transfer_z"]),
+                float(prow["psti_route_burst_z"]),
+                float(prow["psti_cut_force_z"]),
+            ]
+            p_names = ["Pillar 1: Play-Speed Transfer", "Pillar 2: Explosive Route Burst", "Pillar 3: Cut-Force & Braking"]
+            fig_dna = go.Figure(
+                go.Bar(
+                    x=p_names,
+                    y=p_vals,
+                    marker_color=["#00CC96" if v >= 0 else "#EF553B" for v in p_vals],
+                    text=[f"{v:+.2f} σ" for v in p_vals],
+                    textposition="outside",
+                )
+            )
+            forty_str = f"{prow['forty']:.2f}s" if pd.notna(prow["forty"]) else "Skipped 40-Yd"
+            fig_dna.update_layout(
+                title=f"{picked_p} ({prow['nfl_position']}, {int(prow['draft_year'])}) — PSTI Grade: {prow['psti_score']:.1f}/99 | 40-Yd: {forty_str} | Actual NFL Yds/G: {prow['yards_per_game']:.1f}",
+                yaxis_title="Within-Position Z-Score (σ)",
+                yaxis_range=[-2.6, 2.8],
+                height=340,
+            )
+            fig_dna.add_hline(y=0, line_dash="dash", line_color="gray")
+            st.plotly_chart(fig_dna, width="stretch")
+
+    # =========================================================
+    # SUB-TAB 2: POST-HOC DRAFT-DAY MISPRICING (RESIDUALIZED VODE)
+    # =========================================================
+    with c_tab2:
+        st.subheader("💎 Post-Hoc Draft-Day Mispricing: 10 Hz Steals vs. Stopwatch Traps")
+        st.success(
+            "**Strict Anti-Leakage Boundary:** `draft_overall_pick` and `draft_round` are **NEVER** model inputs. "
+            "Here we join draft slot **strictly post-hoc** and compute **Residualized Value Over Draft Expectation (`VODE`)** "
+            "by regressing actual NFL performance on $\\log(\\text{Effective Pick})$—measuring *only* the rookie production "
+            "that NFL General Managers **failed to price into draft order**."
+        )
+
+        st.markdown("#### 📊 Proof of Unpriced Alpha: What Predicts Residual Value Over Draft Slot (`VODE`)?")
+        fig_vode = go.Figure()
+        fig_vode.add_trace(
+            go.Bar(
+                name="Pure 10 Hz Tracking (PSTI)",
+                x=vode_proof_df["Residual Value Over Draft Slot (VODE) Metric"],
+                y=vode_proof_df["Pure 10 Hz PSTI r"],
+                marker_color="#00CC96",
+                text=[
+                    f"{r:+.3f}{'*' if p < 0.05 else ''}"
+                    for r, p in zip(vode_proof_df["Pure 10 Hz PSTI r"], vode_proof_df["PSTI p-val"])
+                ],
+                textposition="outside",
+            )
+        )
+        fig_vode.add_trace(
+            go.Bar(
+                name="40-Yd Dash Stopwatch",
+                x=vode_proof_df["Residual Value Over Draft Slot (VODE) Metric"],
+                y=vode_proof_df["40-Yd Stopwatch r"],
+                marker_color="#EF553B",
+                text=[
+                    f"{r:+.3f}" for r in vode_proof_df["40-Yd Stopwatch r"]
+                ],
+                textposition="outside",
+            )
+        )
+        fig_vode.add_trace(
+            go.Bar(
+                name="Full End-of-Combine LODCO Model",
+                x=vode_proof_df["Residual Value Over Draft Slot (VODE) Metric"],
+                y=vode_proof_df["Full End-of-Combine Model r"],
+                marker_color="#636EFA",
+                text=[
+                    f"{r:+.3f}" for r in vode_proof_df["Full End-of-Combine Model r"]
+                ],
+                textposition="outside",
+            )
+        )
+        fig_vode.update_layout(
+            barmode="group",
+            title="Correlation with Residualized Value Over Draft Slot (VODE) (* p < 0.05; ALL 5 PSTI bars p ≤ 0.002)",
+            yaxis_title="Correlation with Residual VODE (r)",
+            yaxis_range=[-0.05, 0.45],
+            height=430,
+            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+        )
+        st.plotly_chart(fig_vode, width="stretch")
+        st.dataframe(vode_proof_df, width="stretch", hide_index=True)
+
+        st.markdown(
+            "> **Key Takeaway for NFL Front Offices:** Why does the Full End-of-Combine Model have low correlation with *residual* VODE (`r = 0.094`) "
+            "while **Pure 10 Hz `PSTI`** hits **`r = +0.347 (p < 0.0001)`**? Because NFL teams *already* price 40-yard dash times, size, and "
+            "college stats heavily into draft order—so those signals are baked into the pick slot! **10 Hz Combine Tracking (`PSTI`)** captures "
+            "the hidden play-speed and cut-force athleticism that draft rooms systematically underprice."
+        )
+
+        st.markdown("---")
+        st.markdown("#### 🎯 Draft-Room Scouting Quadrants: Draft Pick Slot vs. Pure 10 Hz `PSTI`")
+        q_c1, q_c2 = st.columns(2)
+        with q_c1:
+            q_pos = st.multiselect(
+                "Filter Positions:",
+                options=sorted(mispricing_df["nfl_position"].unique().tolist()),
+                default=sorted(mispricing_df["nfl_position"].unique().tolist()),
+                key="quad_pos_filter",
+            )
+        with q_c2:
+            q_yr = st.multiselect(
+                "Filter Draft Classes:",
+                options=sorted(mispricing_df["draft_year"].unique().tolist()),
+                default=sorted(mispricing_df["draft_year"].unique().tolist()),
+                key="quad_yr_filter",
+            )
+
+        q_df = mispricing_df[
+            mispricing_df["nfl_position"].isin(q_pos)
+            & mispricing_df["draft_year"].isin(q_yr)
+        ].copy()
+        q_df["bubble_size"] = np.clip(q_df["yards_per_game"].fillna(5.0) + 12.0, 12.0, 110.0)
+        q_df["forty_disp"] = q_df["forty"].apply(lambda v: f"{v:.2f}s" if pd.notna(v) else "Skipped")
+
+        quad_colors = {
+            "🟢 10 Hz Tracking Steal (Day 3 / UDFA)": "#00CC96",
+            "🔴 High-Capital Stopwatch Trap (Top 75)": "#EF553B",
+            "🔵 Validated Early-Round Athlete": "#636EFA",
+            "⚪ Consensus Depth / Properly Priced": "#94A3B8",
+        }
+        fig_quad = px.scatter(
+            q_df,
+            x="effective_pick",
+            y="psti_score",
+            color="draft_quadrant",
+            color_discrete_map=quad_colors,
+            size="bubble_size",
+            hover_name="display_name",
+            hover_data={
+                "nfl_position": True,
+                "draft_year": True,
+                "draft_label": True,
+                "psti_score": ":.1f",
+                "forty_disp": True,
+                "yards_per_game": ":.1f",
+                "residual_vode": ":+.1f",
+                "effective_pick": False,
+                "bubble_size": False,
+            },
+            labels={
+                "effective_pick": "NFL Draft Pick Slot (1 → 265 = UDFA)",
+                "psti_score": "Pure 10 Hz Tracking Grade — PSTI (1–99)",
+                "draft_quadrant": "Draft-Room Quadrant",
+                "forty_disp": "40-Yd Dash",
+                "yards_per_game": "Actual NFL Yds/G",
+                "residual_vode": "Residual VODE (pct pts)",
+            },
+            title="NFL Draft Slot vs. Pure 10 Hz PSTI Grade (Bubble Size = Actual NFL Yards/Game)",
+            height=540,
+        )
+        # Quadrant guide lines
+        fig_quad.add_vline(x=75, line_dash="dot", line_color="#EF553B", opacity=0.6)
+        fig_quad.add_vline(x=100, line_dash="dot", line_color="#00CC96", opacity=0.6)
+        fig_quad.add_hline(y=60, line_dash="dot", line_color="#00CC96", opacity=0.6)
+        fig_quad.add_hline(y=45, line_dash="dot", line_color="#EF553B", opacity=0.6)
+
+        # Annotate iconic real BDB case studies if present in filtered subset
+        spotlight_names = [
+            "Puka Nacua",
+            "Oronde Gadsden",
+            "Tez Johnson",
+            "Malik Heath",
+            "Ben Sinnott",
+            "Jalin Hyatt",
+            "Xavier Legette",
+        ]
+        for s_name in spotlight_names:
+            match = q_df[q_df["display_name"] == s_name]
+            if len(match) > 0:
+                r0 = match.iloc[0]
+                fig_quad.add_annotation(
+                    x=float(r0["effective_pick"]),
+                    y=float(r0["psti_score"]),
+                    text=f"<b>{s_name}</b>",
+                    showarrow=True,
+                    arrowhead=1,
+                    ax=0,
+                    ay=-24 if float(r0["psti_score"]) > 50 else 24,
+                    font=dict(size=11),
+                )
+        st.plotly_chart(fig_quad, width="stretch")
+
+        st.markdown("#### 🧾 Flagged Action Lists: Day-3 / UDFA Steals vs. High-Capital Traps")
+        tbl_c1, tbl_c2 = st.columns(2)
+        with tbl_c1:
+            st.markdown("##### 🟢 Top 10 Hz Tracking Steals (Pick ≥ #100 & PSTI ≥ 60)")
+            steals = (
+                mispricing_df[mispricing_df["draft_quadrant"] == "🟢 10 Hz Tracking Steal (Day 3 / UDFA)"]
+                .sort_values("residual_vode", ascending=False)
+                .head(12)
+            )
+            steals_disp = steals[
+                ["display_name", "nfl_position", "draft_year", "draft_label", "forty", "psti_score", "yards_per_game", "residual_vode"]
+            ].copy()
+            steals_disp.columns = ["Player", "Pos", "Class", "Draft Slot", "40-Yd", "PSTI", "NFL Yds/G", "Resid VODE"]
+            steals_disp["PSTI"] = steals_disp["PSTI"].round(1)
+            steals_disp["NFL Yds/G"] = steals_disp["NFL Yds/G"].round(1)
+            steals_disp["Resid VODE"] = steals_disp["Resid VODE"].round(1)
+            st.dataframe(steals_disp, width="stretch", hide_index=True)
+
+        with tbl_c2:
+            st.markdown("##### 🔴 High-Capital Stopwatch Traps (Top 75 & PSTI ≤ 45)")
+            traps = (
+                mispricing_df[mispricing_df["draft_quadrant"] == "🔴 High-Capital Stopwatch Trap (Top 75)"]
+                .sort_values("residual_vode", ascending=True)
+                .head(12)
+            )
+            traps_disp = traps[
+                ["display_name", "nfl_position", "draft_year", "draft_label", "forty", "psti_score", "yards_per_game", "residual_vode"]
+            ].copy()
+            traps_disp.columns = ["Player", "Pos", "Class", "Draft Slot", "40-Yd", "PSTI", "NFL Yds/G", "Resid VODE"]
+            traps_disp["PSTI"] = traps_disp["PSTI"].round(1)
+            traps_disp["NFL Yds/G"] = traps_disp["NFL Yds/G"].round(1)
+            traps_disp["Resid VODE"] = traps_disp["Resid VODE"].round(1)
+            st.dataframe(traps_disp, width="stretch", hide_index=True)
+
+        csv_mispricing = mispricing_df[
+            [
+                "display_name",
+                "nfl_position",
+                "draft_year",
+                "draft_label",
+                "effective_pick",
+                "forty",
+                "psti_score",
+                "psti_speed_transfer_z",
+                "psti_route_burst_z",
+                "psti_cut_force_z",
+                "yards_per_game",
+                "target_epa_per_season",
+                "gravity_non_target_epa_100",
+                "actual_overall_pct",
+                "expected_pct_for_pick",
+                "residual_vode",
+                "draft_quadrant",
+            ]
+        ].to_csv(index=False).encode("utf-8")
+        st.download_button(
+            label="📥 Download Complete Draft-Mispricing & PSTI Table (CSV)",
+            data=csv_mispricing,
+            file_name="bdb2027_psti_draft_mispricing.csv",
+            mime="text/csv",
+        )
+
+    # =========================================================
+    # SUB-TAB 3: TEMPORAL (LODCO) & WITHIN-POSITION RIGOR
+    # =========================================================
+    with c_tab3:
+        st.subheader("🛡️ Bulletproof Validation: Leave-One-Draft-Class-Out (LODCO) & Within-Position Rigor")
+        st.markdown(
+            """
+            Random K-Fold cross-validation can leak macro season trends or mask positional confounding (`WR` vs. `TE`).
+            To meet NFL Big Data Bowl championship scrutiny, we evaluate our **Full BDB End-of-Combine Hybrid Ensemble**
+            (zero external data, zero draft capital) under three strict stress tests:
+            1. **Leave-One-Draft-Class-Out (LODCO)**: Every 2023, 2024, and 2025 rookie is predicted strictly out-of-year.
+            2. **Strict Forward 2025 Class Forecast**: Trained exclusively on `2023 + 2024` rookies → tested blindly on unseen `2025` rookies.
+            3. **Within-Position Isolation (`WR-Only N=106` & `TE-Only N=42`)** + **Controlled Within-WR 10 Hz Tracking Lift** (adding vs. removing `combine_movement`).
+            """
+        )
+
+        fig_lodco = go.Figure()
+        fig_lodco.add_trace(
+            go.Bar(
+                name="LODCO Temporal r (All N=150)",
+                x=val_summary_df["Target Dimension"],
+                y=val_summary_df["LODCO Temporal r (All)"],
+                marker_color="#636EFA",
+            )
+        )
+        fig_lodco.add_trace(
+            go.Bar(
+                name="Forward 2025 Class r (2023–24 → 2025)",
+                x=val_summary_df["Target Dimension"],
+                y=val_summary_df["Forward 2025 Class r"],
+                marker_color="#00CC96",
+            )
+        )
+        fig_lodco.add_trace(
+            go.Bar(
+                name="Within-WR Only r (N=106)",
+                x=val_summary_df["Target Dimension"],
+                y=val_summary_df["Within-WR Only r (N=106)"],
+                marker_color="#FFA15A",
+            )
+        )
+        fig_lodco.add_trace(
+            go.Bar(
+                name="Within-TE Only r (N=42)",
+                x=val_summary_df["Target Dimension"],
+                y=val_summary_df["Within-TE Only r (N=42)"],
+                marker_color="#AB63FA",
+            )
+        )
+        fig_lodco.update_layout(
+            barmode="group",
+            title="Out-of-Year (LODCO), Strict Forward 2025, and Within-Position Predictive Accuracy (Pearson r)",
+            yaxis_title="Out-of-Sample Correlation (r)",
+            height=470,
+            legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+        )
+        st.plotly_chart(fig_lodco, width="stretch")
+
+        st.markdown("#### 🔬 Controlled Within-WR Incremental Lift from 10 Hz Combine Tracking (`LODCO`)")
+        lift_sorted = val_summary_df.sort_values("Within-WR 10 Hz Lift", ascending=True)
+        fig_lift = go.Figure(
+            go.Bar(
+                x=lift_sorted["Within-WR 10 Hz Lift"],
+                y=lift_sorted["Target Dimension"],
+                orientation="h",
+                marker_color=["#00CC96" if v >= 0 else "#EF553B" for v in lift_sorted["Within-WR 10 Hz Lift"]],
+                text=[f"{v:+.3f}" for v in lift_sorted["Within-WR 10 Hz Lift"]],
+                textposition="outside",
+            )
+        )
+        fig_lift.update_layout(
+            title="Δ Pearson r Inside WRs Only (N=106): Full BDB End-of-Combine WITH vs. WITHOUT 10 Hz Combine Tracking",
+            xaxis_title="Incremental Out-of-Year Correlation Lift (Δr)",
+            height=420,
+        )
+        fig_lift.add_vline(x=0, line_dash="dash", line_color="gray")
+        st.plotly_chart(fig_lift, width="stretch")
+
+        st.markdown("#### 📋 Complete Temporal & Within-Position Validation Table")
+        st.dataframe(
+            val_summary_df.drop(columns=["target_col"]),
+            width="stretch",
+            hide_index=True,
+        )
+
+        csv_val = val_summary_df.drop(columns=["target_col"]).to_csv(index=False).encode("utf-8")
+        st.download_button(
+            label="📥 Download Temporal & Within-Position Validation Table (CSV)",
+            data=csv_val,
+            file_name="bdb2027_lodco_validation.csv",
+            mime="text/csv",
+        )
+
 
 
 

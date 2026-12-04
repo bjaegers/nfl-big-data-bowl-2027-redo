@@ -1440,6 +1440,267 @@ def project_player_game(
     }
 
 
+# ---------------------------------------------------------------------------
+# BIG DATA BOWL 2027 CONTENDER ANALYTICS SUITE (Items 2, 3 & 4)
+#   - Item 2: Play-Speed Translation & Cut-Force Index (PSTI) — 100% 10 Hz Tracking
+#   - Item 3: Post-Hoc Draft-Day Mispricing & Residualized Value Over Draft Slot (VODE)
+#   - Item 4: Leave-One-Draft-Class-Out (Temporal) & Within-Position Validation
+# ---------------------------------------------------------------------------
+def _within_position_zscore(frame: pd.DataFrame, col: str, invert: bool = False) -> np.ndarray:
+    z = np.full(len(frame), np.nan, dtype=float)
+    all_v = frame[col].to_numpy(dtype=float, na_value=np.nan)
+    fin_all = all_v[np.isfinite(all_v)]
+    g_mu = float(np.mean(fin_all)) if len(fin_all) > 0 else 0.0
+    g_sd = max(1e-6, float(np.std(fin_all))) if len(fin_all) > 1 else 1.0
+
+    for pos in frame["nfl_position"].unique():
+        mask = (frame["nfl_position"] == pos).to_numpy()
+        vals = all_v[mask]
+        fin = vals[np.isfinite(vals)]
+        if len(fin) >= 5:
+            mu, sd = float(np.mean(fin)), max(1e-6, float(np.std(fin)))
+        else:
+            mu, sd = g_mu, g_sd
+        zv = np.clip((vals - mu) / sd, -3.0, 3.0)
+        z[mask] = -zv if invert else zv
+    return z
+
+
+def _safe_row_nanmean(mats: np.ndarray) -> np.ndarray:
+    valid_cnt = np.sum(np.isfinite(mats), axis=1)
+    safe_sum = np.nansum(mats, axis=1)
+    out = np.full(len(mats), np.nan, dtype=float)
+    has_any = valid_cnt > 0
+    out[has_any] = safe_sum[has_any] / valid_cnt[has_any]
+    return out
+
+
+def compute_psti_index(df: pd.DataFrame):
+    """
+    Computes the Play-Speed Translation & Cut-Force Index (PSTI) strictly from
+    10 Hz Combine Tracking kinematics (`combine_tracking`, 99.3% player coverage,
+    ZERO stopwatch 40-yd times, ZERO college stats, ZERO draft capital):
+      - Pillar 1 (Play-Speed Transfer): route_to_40_speed_ratio, trroute_max_s, drill_slant_ro_max_s
+      - Pillar 2 (Explosive Route Burst): drill_go_route_max_a, drill_gauntlet_max_a, tr40_p90_a, tr40_max_tang_a
+      - Pillar 3 (Cut-Force & Braking Control): trroute_max_centrip, trroute_p90_a, -trroute_max_decel
+    Returns:
+      - enriched_df (with psti_speed_transfer_z, psti_route_burst_z, psti_cut_force_z, psti_score [1-99], psti_pct)
+      - psti_vs_40_df: Side-by-side comparison of PSTI vs 40-Yd Stopwatch across All, WR-Only, and TE-Only cohorts.
+    """
+    out = df.copy()
+    p1_specs = [("route_to_40_speed_ratio", False), ("trroute_max_s", False), ("drill_slant_ro_max_s", False)]
+    p2_specs = [("drill_go_route_max_a", False), ("drill_gauntlet_max_a", False), ("tr40_p90_a", False), ("tr40_max_tang_a", False)]
+    p3_specs = [("trroute_max_centrip", False), ("trroute_p90_a", False), ("trroute_max_decel", True)]
+
+    p1 = _safe_row_nanmean(np.column_stack([_within_position_zscore(out, c, inv) for c, inv in p1_specs]))
+    p2 = _safe_row_nanmean(np.column_stack([_within_position_zscore(out, c, inv) for c, inv in p2_specs]))
+    p3 = _safe_row_nanmean(np.column_stack([_within_position_zscore(out, c, inv) for c, inv in p3_specs]))
+
+    out["psti_speed_transfer_z"] = np.nan_to_num(p1, nan=0.0)
+    out["psti_route_burst_z"] = np.nan_to_num(p2, nan=0.0)
+    out["psti_cut_force_z"] = np.nan_to_num(p3, nan=0.0)
+
+    raw_psti = _safe_row_nanmean(np.column_stack([p1, p2, p3]))
+    raw_psti = np.nan_to_num(raw_psti, nan=0.0)
+    psti_std = max(1e-6, float(np.std(raw_psti)))
+    out["psti_score"] = np.clip(50.0 + 18.0 * ((raw_psti - float(np.mean(raw_psti))) / psti_std), 1.0, 99.0)
+    out["psti_pct"] = out["psti_score"].rank(pct=True) * 100.0
+
+    # Benchmark PSTI vs 40-Yard Dash Stopwatch across All, WR-Only, and TE-Only
+    key_targets = [
+        "yards_per_game",
+        "q4_explosive_per_game",
+        "first_downs_per_100_routes",
+        "third_fourth_conv_per_season",
+        "target_epa_per_season",
+        "gravity_non_target_epa_100",
+    ]
+    cohorts = [
+        ("All Skill Players (N=150)", out),
+        ("Wide Receivers Only (N=106)", out[out["nfl_position"] == "WR"]),
+        ("Tight Ends Only (N=42)", out[out["nfl_position"] == "TE"]),
+    ]
+    rows = []
+    for cohort_lbl, sub in cohorts:
+        for t_col in key_targets:
+            r_p, p_p = pearson_r_pval(sub["psti_score"], sub[t_col])
+            r_40, p_40 = pearson_r_pval(-sub["forty"], sub[t_col])
+            rows.append(
+                {
+                    "Cohort": cohort_lbl,
+                    "Target": TARGET_LABELS[t_col],
+                    "target_col": t_col,
+                    "PSTI (10 Hz Tracking) r": round(float(r_p), 3),
+                    "PSTI p-val": round(float(p_p), 4),
+                    "40-Yd Stopwatch r": round(float(r_40), 3),
+                    "40-Yd p-val": round(float(p_40), 4),
+                    "Δ Advantage (PSTI - 40-Yd)": round(float(r_p - r_40), 3),
+                }
+            )
+    return out, pd.DataFrame(rows)
+
+
+def run_temporal_and_position_validation(df: pd.DataFrame, tier_key=None, registry=None):
+    """
+    Runs strict Leave-One-Draft-Class-Out (LODCO) temporal validation across 2023, 2024, and 2025:
+      - Evaluates every draft class strictly out-of-year (including Forward 2025: trained on 2023+2024 -> tested on 2025).
+      - Evaluates within-position accuracy (WR-Only N=106 and TE-Only N=42) to prove signal is not a position confound.
+      - Computes controlled within-WR 10 Hz Tracking Incremental Lift (with vs without `combine_movement`).
+    """
+    if registry is None:
+        registry = FEATURE_REGISTRY
+    if tier_key is None:
+        tier_key = list(FEATURE_TIERS.keys())[2]  # Full BDB End-of-Combine (zero external data)
+
+    feat_cols = FEATURE_TIERS[tier_key]
+    tier_mod_ids = PRESET_MODULE_TIERS.get(tier_key, ["combine_physical", "combine_movement", "player_bio_conference", "combine_ngs"])
+    no_10hz_mods = [m for m in tier_mod_ids if m != "combine_movement"]
+    no_10hz_cols = registry.get_feature_list(no_10hz_mods) if no_10hz_mods else feat_cols
+
+    def _lodco_oof(cols):
+        Y = df[TARGET_COLUMNS].to_numpy(dtype=float)
+        X_raw = df[cols].to_numpy(dtype=float, na_value=np.nan)
+        pos_all = df["nfl_position"].values
+        exp_all = np.maximum(1.0, df["career_games"].values)
+        phys_idx, move_idx = registry.get_branch_indices(cols)
+
+        oof_hyb = np.zeros_like(Y)
+        for yr in sorted(df["draft_year"].unique()):
+            val_m = (df["draft_year"] == yr).to_numpy()
+            tr_m = ~val_m
+            nn_m = DualBranchCombineNN(phys_idx, move_idx, len(TARGET_COLUMNS), seed=42 + int(yr)).fit(
+                X_raw[tr_m], Y[tr_m]
+            )
+            bay_m = MultiTargetBayesianHierarchicalModel(alpha_prior=55.0).fit(
+                X_raw[tr_m], Y[tr_m], pos_groups=pos_all[tr_m], exposure_weights=exp_all[tr_m]
+            )
+            xgb_m = MultiTargetXGBoostRegressor(seed=42 + int(yr)).fit(X_raw[tr_m], Y[tr_m])
+            p_nn = nn_m.predict(X_raw[val_m])
+            p_bay = bay_m.predict(X_raw[val_m], pos_groups=pos_all[val_m])
+            p_xgb = xgb_m.predict(X_raw[val_m])
+            oof_hyb[val_m] = 0.45 * p_nn + 0.35 * p_bay + 0.20 * p_xgb
+        return oof_hyb
+
+    oof_lodco = _lodco_oof(feat_cols)
+    oof_no10 = _lodco_oof(no_10hz_cols)
+
+    m25 = (df["draft_year"] == 2025).to_numpy()
+    m_wr = (df["nfl_position"] == "WR").to_numpy()
+    m_te = (df["nfl_position"] == "TE").to_numpy()
+
+    val_rows = []
+    for ti, tc in enumerate(TARGET_COLUMNS):
+        y = df[tc].to_numpy(dtype=float)
+        r_all, p_all = pearson_r_pval(y, oof_lodco[:, ti])
+        r_25, p_25 = pearson_r_pval(y[m25], oof_lodco[m25, ti])
+        r_wr, p_wr = pearson_r_pval(y[m_wr], oof_lodco[m_wr, ti])
+        r_te, p_te = pearson_r_pval(y[m_te], oof_lodco[m_te, ti])
+        r_wr_no10, _ = pearson_r_pval(y[m_wr], oof_no10[m_wr, ti])
+        val_rows.append(
+            {
+                "Target Dimension": TARGET_LABELS[tc],
+                "target_col": tc,
+                "LODCO Temporal r (All)": round(float(r_all), 3),
+                "LODCO p-val": round(float(p_all), 4),
+                "Forward 2025 Class r": round(float(r_25), 3),
+                "Within-WR Only r (N=106)": round(float(r_wr), 3),
+                "Within-WR p-val": round(float(p_wr), 4),
+                "Within-TE Only r (N=42)": round(float(r_te), 3),
+                "Within-WR 10 Hz Lift": round(float(r_wr - r_wr_no10), 3),
+            }
+        )
+    return oof_lodco, pd.DataFrame(val_rows)
+
+
+def run_draft_mispricing_analysis(con, df_with_psti: pd.DataFrame, oof_lodco: np.ndarray):
+    """
+    Post-hoc Draft-Day Mispricing & Residualized Value Over Draft Expectation (VODE) Analysis.
+    NOTE: `draft_overall_pick` and `draft_round` are NEVER used as model inputs. They are joined
+    strictly post-hoc here to evaluate whether 10 Hz Combine Tracking (`PSTI`) identifies real
+    NFL Draft mispricing (Day-3 Steals vs. Early-Round Stopwatch Traps) after controlling for draft capital.
+    """
+    draft_meta = con.execute("""
+        SELECT nfl_id, draft_round, draft_overall_pick
+        FROM players
+        WHERE nfl_position IN ('WR', 'TE', 'RB', 'FB')
+    """).df()
+
+    m_df = df_with_psti.merge(draft_meta, on="nfl_id", how="left")
+    m_df["effective_pick"] = m_df["draft_overall_pick"].fillna(265.0).astype(float)
+    m_df["draft_label"] = np.where(
+        m_df["draft_overall_pick"].notna(),
+        "Rd " + m_df["draft_round"].fillna(0).astype(int).astype(str) + " (#" + m_df["draft_overall_pick"].fillna(0).astype(int).astype(str) + ")",
+        "UDFA",
+    )
+
+    m_df["lodco_pred_ypg"] = oof_lodco[:, 0]
+    m_df["lodco_pred_q4exp"] = oof_lodco[:, 4]
+    m_df["lodco_pred_epa"] = oof_lodco[:, 8]
+    m_df["lodco_pred_grav"] = oof_lodco[:, 10]
+
+    m_df["model_overall_pct"] = (
+        0.25 * m_df["lodco_pred_ypg"].rank(pct=True)
+        + 0.25 * m_df["lodco_pred_q4exp"].rank(pct=True)
+        + 0.25 * m_df["lodco_pred_epa"].rank(pct=True)
+        + 0.25 * m_df["lodco_pred_grav"].rank(pct=True)
+    ) * 100.0
+
+    m_df["actual_overall_pct"] = (
+        0.25 * m_df["yards_per_game"].rank(pct=True)
+        + 0.25 * m_df["q4_explosive_per_game"].rank(pct=True)
+        + 0.25 * m_df["target_epa_per_season"].rank(pct=True)
+        + 0.25 * m_df["gravity_non_target_epa_100"].rank(pct=True)
+    ) * 100.0
+
+    # Strict Residualized Value Over Draft Expectation (regress actual outcome on log(effective_pick))
+    x_pick = np.log(m_df["effective_pick"].to_numpy(dtype=float))
+    y_ov = m_df["actual_overall_pct"].to_numpy(dtype=float)
+    sl_ov, ic_ov = np.polyfit(x_pick, y_ov, 1)
+    m_df["expected_pct_for_pick"] = sl_ov * x_pick + ic_ov
+    m_df["residual_vode"] = y_ov - m_df["expected_pct_for_pick"]
+
+    # Classify Draft-Room Scouting Quadrants based strictly on Pick Slot vs Pure 10 Hz PSTI
+    def _quadrant(r):
+        if r["effective_pick"] >= 100 and r["psti_score"] >= 60.0:
+            return "🟢 10 Hz Tracking Steal (Day 3 / UDFA)"
+        if r["effective_pick"] <= 75 and r["psti_score"] <= 45.0:
+            return "🔴 High-Capital Stopwatch Trap (Top 75)"
+        if r["effective_pick"] <= 75 and r["psti_score"] > 45.0:
+            return "🔵 Validated Early-Round Athlete"
+        return "⚪ Consensus Depth / Properly Priced"
+
+    m_df["draft_quadrant"] = m_df.apply(_quadrant, axis=1)
+
+    # Proof Table: PSTI vs 40-Yd Stopwatch vs Full LODCO Model in predicting Residualized VODE
+    vode_targets = [
+        ("Composite NFL Impact Percentile", "actual_overall_pct"),
+        ("Offensive Gravity (Decoy EPA/100)", "gravity_non_target_epa_100"),
+        ("Value Creation (Target EPA+/Season)", "target_epa_per_season"),
+        ("Rookie Yards / Game", "yards_per_game"),
+        ("Q4 Explosive Plays (15+ yd / Season)", "q4_explosive_per_game"),
+    ]
+    proof_rows = []
+    for lbl, y_col in vode_targets:
+        y = m_df[y_col].to_numpy(dtype=float)
+        sl, ic = np.polyfit(x_pick, y, 1)
+        resid = y - (sl * x_pick + ic)
+        r_psti, p_psti = pearson_r_pval(m_df["psti_score"], resid)
+        r_40, p_40 = pearson_r_pval(-m_df["forty"], resid)
+        r_mod, p_mod = pearson_r_pval(m_df["model_overall_pct"], resid)
+        proof_rows.append(
+            {
+                "Residual Value Over Draft Slot (VODE) Metric": lbl,
+                "Pure 10 Hz PSTI r": round(float(r_psti), 3),
+                "PSTI p-val": round(float(p_psti), 4),
+                "40-Yd Stopwatch r": round(float(r_40), 3),
+                "40-Yd p-val": round(float(p_40), 4),
+                "Full End-of-Combine Model r": round(float(r_mod), 3),
+            }
+        )
+
+    return m_df, pd.DataFrame(proof_rows)
+
+
 if __name__ == "__main__":
     print("Building Skill Position Combine, Movement & Team-Impact dataset from DuckDB...")
     df, player_games_df, _ = build_skill_position_dataset()
