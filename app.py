@@ -6,7 +6,14 @@ import plotly.express as px
 import plotly.graph_objects as go
 import os
 import time
+import importlib
+import feature_modules as fm
 import skill_position_nn as spnn
+
+# Guard against Streamlit Cloud hot-reloads leaving stale sibling modules in sys.modules
+if not hasattr(spnn, "run_shorts_to_pads_analysis") or not hasattr(spnn, "run_judge_robustness_audit"):
+    importlib.reload(fm)
+    importlib.reload(spnn)
 
 st.set_page_config(
     page_title="NFL Big Data Bowl - Database Explorer",
@@ -19,16 +26,17 @@ _ROOT_DIR = os.path.dirname(os.path.abspath(__file__))
 _FULL_DB = os.path.join(_ROOT_DIR, "nfl_data.duckdb")
 _LITE_DB = os.path.join(_ROOT_DIR, "nfl_data_lite.duckdb")
 DB_PATH = _FULL_DB if os.path.exists(_FULL_DB) else _LITE_DB
+_DB_MTIME = os.path.getmtime(DB_PATH) if os.path.exists(DB_PATH) else 0.0
 
 @st.cache_resource
-def get_db_connection():
+def get_db_connection(db_mtime: float = 0.0):
     if not os.path.exists(DB_PATH):
         st.error(f"Database file '{DB_PATH}' not found. Please run `python build_database.py` first.")
         st.stop()
     # Connect read-only so multiple queries/tabs can run concurrently safely
     return duckdb.connect(DB_PATH, read_only=True)
 
-con = get_db_connection()
+con = get_db_connection(_DB_MTIME)
 
 # Sidebar: Database Overview
 st.sidebar.title("🏈 NFL BDB Query Engine")
