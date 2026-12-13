@@ -978,6 +978,144 @@ def make_fig7_judge_audit(audit_df: pd.DataFrame):
     _save_canvas(img, "fig7_judge_robustness_audit.png")
 
 
+# ---------------------------------------------------------------------------
+# FIGURE 8: Cross-Position Generalizability Across All 500 Role-Defined Players
+# ---------------------------------------------------------------------------
+def make_fig8_cross_position(cross_df: pd.DataFrame):
+    W, H = 1440, 700
+    img, draw = _new_canvas(W, H)
+    _draw_header(
+        draw, W,
+        "Beyond Pass Catchers: Testing the 10 Hz Physics Law Across All 500 Role-Defined BDB Players",
+        "10 Hz positional-drill tracking beats the 40-yd dash in all 5 Change-of-Direction/Mirror/Bend roles (WR, TE, CB, DT, OL) — while linear 40-yd burst wins on EDGE and scheme dominates Safeties.",
+    )
+
+    _draw_panel(draw, 36, 124, 718, 652, "Raw NFL Predictive Signal (Pearson r — Within-Class/Pos)")
+    _draw_panel(draw, 738, 124, 1404, 652, "Unpriced Draft-Day Alpha (Residual VODE — Post-Hoc)")
+
+    _draw_legend(draw, 54, 160, [
+        ("10 Hz Combine Tracking (* p<0.05, ** p<0.01)", EMERALD),
+        ("40-Yard Dash Stopwatch (z-scored)", CORAL),
+    ])
+    _draw_legend(draw, 756, 160, [
+        ("10 Hz Residual VODE (* p<0.05, ** p<0.01)", EMERALD),
+        ("40-Yd Stopwatch Residual VODE", CORAL),
+    ])
+
+    f_lbl = _font(11, bold=True)
+    f_sub = _font(9, bold=False)
+    f_val = _font(10, bold=True)
+    f_ax = _font(10, bold=False)
+
+    gy0, gy1 = 200, 606
+    n_rows = len(cross_df)
+    rh = (gy1 - gy0) / n_rows
+
+    # Subtle shaded green band for top 5 Change-of-Direction/Mirror/Bend cohorts
+    div_y = (gy0 + 5 * rh) * SCALE
+    draw.rectangle([48 * SCALE, (gy0 - 4) * SCALE, 706 * SCALE, div_y - 2 * SCALE], fill=(244, 253, 248))
+    draw.rectangle([750 * SCALE, (gy0 - 4) * SCALE, 1392 * SCALE, div_y - 2 * SCALE], fill=(244, 253, 248))
+    _dashed_line(draw, 48 * SCALE, div_y, 706 * SCALE, div_y, EMERALD, width=1)
+    _dashed_line(draw, 750 * SCALE, div_y, 1392 * SCALE, div_y, EMERALD, width=1)
+
+    # Left panel: Raw predictive r
+    lx0, lx1 = 278, 678
+    lmin, lmax = -0.08, 0.54
+
+    def xl(v):
+        return (lx0 + (v - lmin) / (lmax - lmin) * (lx1 - lx0)) * SCALE
+
+    for tick in [0.0, 0.1, 0.2, 0.3, 0.4, 0.5]:
+        tx = xl(tick)
+        draw.line([tx, gy0 * SCALE, tx, gy1 * SCALE], fill=AXIS_COLOR if tick == 0 else GRID_COLOR, width=(2 if tick == 0 else 1) * SCALE)
+        tl = f"{tick:+.1f}" if tick != 0 else "0.0"
+        tw, _ = _text_wh(draw, tl, f_ax)
+        draw.text((tx - tw / 2, (gy1 + 8) * SCALE), tl, fill=TEXT_MUTED, font=f_ax)
+
+    # Right panel: Residual VODE r
+    rx0, rx1 = 965, 1365
+    rmin, rmax = -0.40, 0.46
+
+    def xr(v):
+        return (rx0 + (v - rmin) / (rmax - rmin) * (rx1 - rx0)) * SCALE
+
+    for tick in [-0.3, -0.2, -0.1, 0.0, 0.1, 0.2, 0.3, 0.4]:
+        tx = xr(tick)
+        draw.line([tx, gy0 * SCALE, tx, gy1 * SCALE], fill=AXIS_COLOR if tick == 0 else GRID_COLOR, width=(2 if tick == 0 else 1) * SCALE)
+        tl = f"{tick:+.1f}" if tick != 0 else "0.0"
+        tw, _ = _text_wh(draw, tl, f_ax)
+        draw.text((tx - tw / 2, (gy1 + 8) * SCALE), tl, fill=TEXT_MUTED, font=f_ax)
+
+    z0_l = xl(0.0)
+    z0_r = xr(0.0)
+    bh = 14
+
+    for i, (_, r) in enumerate(cross_df.iterrows()):
+        cy = gy0 + (i + 0.5) * rh
+        title_str = f"{r['Position Cohort']} (N={int(r['N'])})"
+        sub_str = str(r["Headline NFL Metric"])
+
+        # Left label
+        tw1, _ = _text_wh(draw, title_str, f_lbl)
+        tw2, _ = _text_wh(draw, sub_str, f_sub)
+        draw.text(((lx0 - 12) * SCALE - tw1, (cy - 13) * SCALE), title_str, fill=TEXT_DARK, font=f_lbl)
+        draw.text(((lx0 - 12) * SCALE - tw2, (cy + 3) * SCALE), sub_str, fill=TEXT_MUTED, font=f_sub)
+
+        # Left bars
+        r10, p10 = float(r["10 Hz Tracking r"]), float(r["10 Hz p-val"])
+        r40, p40 = float(r["40-Yd Stopwatch r"]), float(r["40-Yd p-val"])
+        x10 = xl(r10)
+        yt = (cy - bh - 1) * SCALE
+        draw.rounded_rectangle([min(z0_l, x10), yt, max(z0_l, x10), yt + bh * SCALE], radius=3 * SCALE, fill=EMERALD)
+        st10 = "**" if p10 < 0.01 else ("*" if p10 < 0.05 else "")
+        vt10 = f"{r10:+.3f}{st10}"
+        _, vth = _text_wh(draw, vt10, f_val)
+        draw.text((max(z0_l, x10) + 5 * SCALE, yt + (bh * SCALE - vth) / 2), vt10, fill=EMERALD, font=f_val)
+
+        x40 = xl(r40)
+        yb = (cy + 1) * SCALE
+        draw.rounded_rectangle([min(z0_l, x40), yb, max(z0_l, x40), yb + bh * SCALE], radius=3 * SCALE, fill=CORAL)
+        st40 = "**" if p40 < 0.01 else ("*" if p40 < 0.05 else "")
+        vt40 = f"{r40:+.3f}{st40}"
+        _, vth = _text_wh(draw, vt40, f_val)
+        draw.text((max(z0_l, x40) + 5 * SCALE, yb + (bh * SCALE - vth) / 2), vt40, fill=CORAL, font=f_val)
+
+        # Right label (archetype + delta VODE edge)
+        delta_v = float(r["Δ VODE Edge (10 Hz - 40-Yd)"])
+        r_lbl1 = str(r["Position Cohort"])
+        r_lbl2 = f"Δ VODE Edge: {delta_v:+.3f}"
+        rtw1, _ = _text_wh(draw, r_lbl1, f_lbl)
+        rtw2, _ = _text_wh(draw, r_lbl2, f_val)
+        draw.text(((rx0 - 12) * SCALE - rtw1, (cy - 13) * SCALE), r_lbl1, fill=TEXT_DARK, font=f_lbl)
+        draw.text(((rx0 - 12) * SCALE - rtw2, (cy + 3) * SCALE), r_lbl2, fill=EMERALD if delta_v > 0 else CORAL, font=f_val)
+
+        # Right bars (Residual VODE)
+        rv10, pv10 = float(r["10 Hz VODE r"]), float(r["10 Hz VODE p-val"])
+        rv40 = float(r["40-Yd VODE r"])
+
+        xv10 = xr(rv10)
+        draw.rounded_rectangle([min(z0_r, xv10), yt, max(z0_r, xv10), yt + bh * SCALE], radius=3 * SCALE, fill=EMERALD)
+        sv10 = "**" if pv10 < 0.01 else ("*" if pv10 < 0.05 else "")
+        tv10 = f"{rv10:+.3f}{sv10}"
+        tvw10, tvh10 = _text_wh(draw, tv10, f_val)
+        if rv10 >= 0:
+            draw.text((xv10 + 5 * SCALE, yt + (bh * SCALE - tvh10) / 2), tv10, fill=EMERALD, font=f_val)
+        else:
+            draw.text((xv10 - tvw10 - 5 * SCALE, yt + (bh * SCALE - tvh10) / 2), tv10, fill=EMERALD, font=f_val)
+
+        xv40 = xr(rv40)
+        draw.rounded_rectangle([min(z0_r, xv40), yb, max(z0_r, xv40), yb + bh * SCALE], radius=3 * SCALE, fill=CORAL)
+        tv40 = f"{rv40:+.3f}"
+        tvw40, tvh40 = _text_wh(draw, tv40, f_val)
+        if rv40 >= 0:
+            draw.text((xv40 + 5 * SCALE, yb + (bh * SCALE - tvh40) / 2), tv40, fill=CORAL, font=f_val)
+        else:
+            draw.text((xv40 - tvw40 - 5 * SCALE, yb + (bh * SCALE - tvh40) / 2), tv40, fill=CORAL, font=f_val)
+
+    _draw_footer(draw, W, H, "Source: 500 role-defined players across 7 BDB 2027 cohorts (excluding 5 generic DB, 3 ILB/MLB, 1 RB, 1 FB). Green zone = Change-of-Direction/Mirror/Bend roles; below line = Linear Burst (EDGE) & Scheme (S).")
+    _save_canvas(img, "fig8_cross_position_generalizability.png")
+
+
 def main():
     print("Loading hardened BDB 2027 pipeline from nfl_data_lite.duckdb...")
     con = duckdb.connect(DB_PATH, read_only=True)
@@ -987,9 +1125,10 @@ def main():
     mispricing_df, vode_proof_df = spnn.run_draft_mispricing_analysis(con, df_psti, oof_lodco)
     stp_df, paradox_df, route_tree_df, arch_df = spnn.run_shorts_to_pads_analysis(con, df_psti)
     audit_df = spnn.run_judge_robustness_audit(con, mispricing_df, stp_df)
+    cross_summary_df, _ = spnn.run_cross_position_generalizability(con, mispricing_df)
     con.close()
 
-    print("Generating 7 publication-grade figures into submission/figures/...")
+    print("Generating 8 publication-grade figures into submission/figures/...")
     make_fig1_psti_vs_40yd(psti_vs_40_df)
     make_fig2_speed_paradox(paradox_df)
     make_fig3_draft_mispricing(mispricing_df, vode_proof_df)
@@ -997,7 +1136,8 @@ def main():
     make_fig5_oc_playbook(route_tree_df, arch_df)
     make_fig6_lodco_and_lift(val_summary_df)
     make_fig7_judge_audit(audit_df)
-    print("All 7 figures generated successfully!")
+    make_fig8_cross_position(cross_summary_df)
+    print("All 8 figures generated successfully!")
 
 
 if __name__ == "__main__":

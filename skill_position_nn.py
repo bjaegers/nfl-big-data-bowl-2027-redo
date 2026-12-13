@@ -1990,6 +1990,261 @@ def run_judge_robustness_audit(con, mispricing_df: pd.DataFrame, stp_df: pd.Data
     return pd.DataFrame(rows)
 
 
+def run_cross_position_generalizability(con, mispricing_df: pd.DataFrame):
+    """
+    Whole-Dataset Generalizability Check Across All 500 Role-Defined Players in BDB 2027:
+      Tests the universal biomechanical law — where 10 Hz Combine positional-drill
+      kinematics beat the 40-yard dash (and uncover unpriced Residual VODE) vs. where
+      linear stopwatch explosion still wins (EDGE) or scheme dominates (Safeties).
+    Covers 7 clean cohorts: WR (106), TE (42), CB (60), Interior DL DT/NT (52),
+    Offensive Line G/T/C (121), EDGE DE/OLB (66), and Safeties SS/FS (53).
+    """
+    sql_ct = """
+    WITH ct_raw AS (
+        SELECT
+            ct.nfl_id,
+            ct.drill_type,
+            ct.drill_name,
+            ct.time,
+            ct.s,
+            ct.a,
+            ct.dir,
+            LAG(ct.s) OVER (PARTITION BY ct.nfl_id, ct.drill_name, ct.attempt ORDER BY ct.time) AS prev_s,
+            LAG(ct.dir) OVER (PARTITION BY ct.nfl_id, ct.drill_name, ct.attempt ORDER BY ct.time) AS prev_dir
+        FROM combine_tracking ct
+        JOIN players p ON ct.nfl_id = p.nfl_id
+        WHERE p.nfl_position IN ('DT', 'DE', 'OLB', 'NT', 'G', 'T', 'C', 'CB', 'SS', 'FS')
+    ),
+    ct_k AS (
+        SELECT
+            nfl_id,
+            drill_type,
+            drill_name,
+            s,
+            a,
+            CASE WHEN prev_s IS NOT NULL THEN (s - prev_s) * 10.0 END AS tang_a,
+            CASE WHEN prev_dir IS NOT NULL AND s >= 1.5 THEN
+                s * (LEAST(ABS(dir - prev_dir), 360.0 - ABS(dir - prev_dir)) * 0.017453292519943295 * 10.0)
+            END AS centrip_a
+        FROM ct_raw
+        WHERE s IS NOT NULL
+    )
+    SELECT
+        nfl_id,
+        MAX(s) FILTER (WHERE drill_type LIKE 'SKILL_DRILLS_%') AS sk_max_s,
+        QUANTILE_CONT(a, 0.95) FILTER (WHERE drill_type LIKE 'SKILL_DRILLS_%') AS sk_p95_a,
+        QUANTILE_CONT(centrip_a, 0.95) FILTER (WHERE drill_type LIKE 'SKILL_DRILLS_%' AND centrip_a < 25.0) AS sk_p95_centrip,
+        -QUANTILE_CONT(tang_a, 0.05) FILTER (WHERE drill_type LIKE 'SKILL_DRILLS_%' AND tang_a > -15.0) AS sk_p05_braking,
+        QUANTILE_CONT(a, 0.90) FILTER (WHERE drill_type = 'FORTY_YARD_DASH') AS tr40_p90_a,
+        MAX(s) FILTER (WHERE drill_type LIKE 'SKILL_DRILLS_%')
+            / NULLIF(MAX(s) FILTER (WHERE drill_type = 'FORTY_YARD_DASH'), 0) AS sk_to_40_ratio,
+        MAX(centrip_a) FILTER (WHERE drill_name = 'RUN_THE_HOOP_DRILL' AND centrip_a < 25.0) AS dl_hoop_centrip,
+        MAX(a) FILTER (WHERE drill_name = 'PASS_RUSH_DRILL') AS dl_rush_max_a,
+        MAX(s) FILTER (WHERE drill_name = 'RUN_THE_HOOP_DRILL') AS dl_hoop_max_s,
+        MAX(a) FILTER (WHERE drill_name IN ('PASS_PRO_MIRROR_DRILL', 'PASS_PRO-MIRROR_DRILL', 'FIVE_YARD_WAVE_DRILL_SLIDE_AND_SHUFFLE')) AS ol_mirror_max_a,
+        MAX(centrip_a) FILTER (WHERE drill_name IN ('PASS_PRO_MIRROR_DRILL', 'PASS_PRO-MIRROR_DRILL', 'FIVE_YARD_WAVE_DRILL_SLIDE_AND_SHUFFLE') AND centrip_a < 25.0) AS ol_mirror_centrip
+    FROM ct_k
+    GROUP BY nfl_id
+    """
+    ct_df = con.execute(sql_ct).df()
+
+    base_df = con.execute("""
+        SELECT
+            p.nfl_id, p.display_name, p.nfl_position, p.draft_year,
+            p.draft_round, p.draft_overall_pick,
+            c.forty, c.ten_yd_split
+        FROM players p
+        JOIN combine_results c ON p.nfl_id = c.nfl_id
+        WHERE p.nfl_position IN ('DT', 'DE', 'OLB', 'NT', 'G', 'T', 'C', 'CB', 'SS', 'FS')
+    """).df().merge(ct_df, on="nfl_id", how="left")
+    base_df["effective_pick"] = base_df["draft_overall_pick"].fillna(265.0).astype(float)
+    base_df["draft_label"] = np.where(
+        base_df["draft_overall_pick"].notna(),
+        "Rd " + base_df["draft_round"].fillna(0).astype(int).astype(str) + " (#" + base_df["draft_overall_pick"].fillna(0).astype(int).astype(str) + ")",
+        "UDFA",
+    )
+
+    out_df = con.execute("""
+        WITH pp AS (
+            SELECT
+                pp.nfl_id, pp.game_id,
+                pp.pressure_allowed, pp.player_get_off,
+                pp.time_to_pressure, pp.time_to_qb_hurry, pp.sack,
+                pp.coverage_assignment
+            FROM player_play pp
+            JOIN players p ON pp.nfl_id = p.nfl_id
+            WHERE p.nfl_position IN ('DT', 'DE', 'OLB', 'NT', 'G', 'T', 'C', 'CB', 'SS', 'FS')
+              AND (pp.play_nullified_by_penalty IS NULL OR pp.play_nullified_by_penalty = 'N')
+        )
+        SELECT
+            nfl_id,
+            COUNT(DISTINCT game_id) AS career_games,
+            COUNT(*) FILTER (WHERE pressure_allowed IS NOT NULL) AS ol_pass_pro_snaps,
+            COUNT(*) FILTER (WHERE player_get_off IS NOT NULL) AS dl_rush_snaps,
+            AVG(player_get_off) FILTER (WHERE player_get_off IS NOT NULL) AS dl_avg_get_off,
+            COUNT(*) FILTER (WHERE time_to_pressure IS NOT NULL OR time_to_qb_hurry IS NOT NULL OR COALESCE(sack, 0) > 0) AS dl_total_pressures,
+            COUNT(*) FILTER (WHERE coverage_assignment IS NOT NULL) AS db_cov_snaps
+        FROM pp
+        GROUP BY nfl_id
+    """).df()
+
+    other = base_df.merge(out_df, on="nfl_id", how="left")
+    for c in ["career_games", "ol_pass_pro_snaps", "dl_rush_snaps", "dl_total_pressures", "db_cov_snaps"]:
+        other[c] = other[c].fillna(0.0)
+    seasons_eq = np.maximum(1.0, other["career_games"] / 15.0)
+    other["ol_pass_pro_per_season"] = other["ol_pass_pro_snaps"] / seasons_eq
+    other["dl_pressures_per_season"] = other["dl_total_pressures"] / seasons_eq
+    other["dl_fast_get_off"] = np.where(other["dl_rush_snaps"] >= 30, -other["dl_avg_get_off"], np.nan)
+    other["db_cov_snaps_per_season"] = other["db_cov_snaps"] / seasons_eq
+
+    summary_rows = []
+    player_frames = []
+
+    # 1 & 2: WR and TE directly from hardened mispricing_df (exact consistency!)
+    for pos, lbl, y_col, y_lbl in [
+        ("WR", "Wide Receivers (WR)", "yards_per_game", "Yr-1 Rookie Yards / Game"),
+        ("TE", "Tight Ends (TE)", "target_epa_per_season", "Target EPA+ / Season"),
+    ]:
+        sub = mispricing_df[mispricing_df["nfl_position"] == pos].copy()
+        z40 = _within_class_position_zscore(sub, "forty", invert=True)
+        y = sub[y_col].to_numpy(dtype=float)
+        x_pick = np.log(sub["effective_pick"].to_numpy(dtype=float))
+        sl, ic = np.polyfit(x_pick, y, 1)
+        resid = y - (sl * x_pick + ic)
+        r10, p10 = pearson_r_pval(sub["psti_score"], y)
+        r40, p40 = pearson_r_pval(z40, y)
+        rv10, pv10 = pearson_r_pval(sub["psti_score"], resid)
+        rv40, _ = pearson_r_pval(z40, resid)
+        summary_rows.append(
+            {
+                "Position Cohort": lbl,
+                "N": int(len(sub)),
+                "Physics Archetype": "Change-of-Direction / Cut-Force",
+                "Headline NFL Metric": y_lbl,
+                "10 Hz Tracking r": round(float(r10), 3),
+                "10 Hz p-val": round(float(p10), 4),
+                "40-Yd Stopwatch r": round(float(r40), 3),
+                "40-Yd p-val": round(float(p40), 4),
+                "10 Hz VODE r": round(float(rv10), 3),
+                "10 Hz VODE p-val": round(float(pv10), 4),
+                "40-Yd VODE r": round(float(rv40), 3),
+                "Δ VODE Edge (10 Hz - 40-Yd)": round(float(rv10 - rv40), 3),
+                "Key 10 Hz Drill Signature": "Route Cut-Force & Burst (PSTI)",
+            }
+        )
+
+    # 3-7: CB, Interior DL, OL, EDGE, Safeties
+    cohort_specs = [
+        (
+            "Cornerbacks (CB)",
+            ["CB"],
+            "Change-of-Direction / Mirror",
+            "db_cov_snaps_per_season",
+            "Coverage Snaps / Season",
+            ["sk_max_s", "sk_p95_a", "sk_p95_centrip", "sk_p05_braking", "tr40_p90_a", "sk_to_40_ratio"],
+            "DB Break, W-Drill & Mirror Kinematics",
+        ),
+        (
+            "Interior DL (DT / NT)",
+            ["DT", "NT"],
+            "Bend / Burst / Cut-Force",
+            "dl_pressures_per_season",
+            "Pressures / Season",
+            ["dl_hoop_centrip", "dl_rush_max_a", "dl_hoop_max_s"],
+            "Run-the-Hoop Bend + Pass Rush Burst",
+        ),
+        (
+            "Offensive Line (G / T / C)",
+            ["G", "T", "C"],
+            "Lateral Mirror / Slide",
+            "ol_pass_pro_per_season",
+            "Pass-Pro Snaps / Season",
+            ["ol_mirror_max_a", "ol_mirror_centrip"],
+            "Pass-Pro Mirror + 5-Yd Wave Slide",
+        ),
+        (
+            "EDGE Rushers (DE / OLB)",
+            ["DE", "OLB"],
+            "Linear Snap Explosion",
+            "dl_fast_get_off",
+            "Fast Snap Get-Off (-sec)",
+            ["dl_hoop_centrip", "dl_rush_max_a", "dl_hoop_max_s"],
+            "Linear 10-Yd/40-Yd Split Wins",
+        ),
+        (
+            "Safeties (SS / FS)",
+            ["SS", "FS"],
+            "Pre-Snap IQ & Scheme",
+            "db_cov_snaps_per_season",
+            "Coverage Snaps / Season",
+            ["sk_max_s", "sk_p95_a", "sk_p95_centrip", "sk_p05_braking", "tr40_p90_a", "sk_to_40_ratio"],
+            "Scheme / Mental Processing Dominates",
+        ),
+    ]
+
+    for lbl, pos_list, arch, y_col, y_lbl, feat_cols, sig_txt in cohort_specs:
+        sub = other[other["nfl_position"].isin(pos_list)].copy()
+        z_mat = np.column_stack([_within_class_position_zscore(sub, f, invert=False) for f in feat_cols])
+        raw_idx = np.nan_to_num(_safe_row_nanmean(z_mat, eb_shrink_k=0.75), nan=0.0)
+        sd_i = max(1e-6, float(np.std(raw_idx)))
+        sub["ten_hz_score"] = np.clip(50.0 + 18.0 * ((raw_idx - float(np.mean(raw_idx))) / sd_i), 1.0, 99.0)
+        z40 = _within_class_position_zscore(sub, "forty", invert=True)
+
+        y = sub[y_col].to_numpy(dtype=float)
+        fin = np.isfinite(y)
+        x_pick = np.log(sub["effective_pick"].to_numpy(dtype=float))
+        sl, ic = np.polyfit(x_pick[fin], y[fin], 1)
+        resid = np.full(len(sub), np.nan)
+        resid[fin] = y[fin] - (sl * x_pick[fin] + ic)
+
+        r10, p10 = pearson_r_pval(sub["ten_hz_score"], y)
+        r40, p40 = pearson_r_pval(z40, y)
+        rv10, pv10 = pearson_r_pval(sub["ten_hz_score"], resid)
+        rv40, _ = pearson_r_pval(z40, resid)
+
+        summary_rows.append(
+            {
+                "Position Cohort": lbl,
+                "N": int(fin.sum()),
+                "Physics Archetype": arch,
+                "Headline NFL Metric": y_lbl,
+                "10 Hz Tracking r": round(float(r10), 3),
+                "10 Hz p-val": round(float(p10), 4),
+                "40-Yd Stopwatch r": round(float(r40), 3),
+                "40-Yd p-val": round(float(p40), 4),
+                "10 Hz VODE r": round(float(rv10), 3),
+                "10 Hz VODE p-val": round(float(pv10), 4),
+                "40-Yd VODE r": round(float(rv40), 3),
+                "Δ VODE Edge (10 Hz - 40-Yd)": round(float(rv10 - rv40), 3),
+                "Key 10 Hz Drill Signature": sig_txt,
+            }
+        )
+
+        sub["cohort_label"] = lbl
+        sub["headline_metric"] = y_lbl
+        sub["headline_value"] = y
+        sub["residual_vode"] = resid
+        player_frames.append(
+            sub[
+                [
+                    "display_name",
+                    "nfl_position",
+                    "draft_year",
+                    "draft_label",
+                    "effective_pick",
+                    "forty",
+                    "ten_hz_score",
+                    "cohort_label",
+                    "headline_metric",
+                    "headline_value",
+                    "residual_vode",
+                ]
+            ]
+        )
+
+    return pd.DataFrame(summary_rows), pd.concat(player_frames, ignore_index=True)
+
+
 if __name__ == "__main__":
     print("Building Skill Position Combine, Movement & Team-Impact dataset from DuckDB...")
     df, player_games_df, _ = build_skill_position_dataset()
